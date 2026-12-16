@@ -44,10 +44,10 @@ Zotero AI Reading 是一个 Zotero 7+ 插件，用来把当前选中文献的 PD
 - 自动找到当前选中文献的本地 PDF 附件。
 - 根据固定提示和用户追加提示生成完整提示词。
 - 支持 `{title}`、`{authors}`、`{pdfText}` 等占位符。
-- 自动复制生成的提示词到剪贴板。
+- 支持自动填写提示词和手动粘贴。
 - 支持 ChatGPT、Claude、Grok、Gemini、ChatGLM、DeepSeek 和自定义 URL。
 - Google Drive 模式会为 Google Drive for desktop 下的 PDF 生成可访问链接。
-- PDF 文件模式会把本地 PDF 放到 macOS 剪贴板，并可先粘贴 PDF、再粘贴提示词。
+- 在 macOS 阅读器面板内向 ChatGPT、Claude 和 Gemini 直接添加 PDF，并显示附件状态。
 - 支持向配置好的 http/https 网页 AI 自动粘贴。
 - 支持在 Zotero 阅读器右侧打开 Web AI 面板，进行左右分栏阅读。
 - 会按 PDF 和 AI 服务记录右侧面板变化后的会话 URL，再次打开时可继续历史对话。
@@ -57,19 +57,15 @@ Zotero AI Reading 是一个 Zotero 7+ 插件，用来把当前选中文献的 PD
 
 ## 隐私
 
-插件设置保存在本机 Zotero 偏好设置中。插件不包含 API key，也不会调用私有后端服务。PDF 内容只会通过用户选择的模式传输：Google Drive 链接、本地 PDF 文件剪贴板粘贴，或 Zotero 已索引的 PDF 文本剪贴板粘贴。
+设置和历史对话链接保存在本机 Zotero 偏好设置中。插件不包含 API 密钥，也没有自建后端。根据传输模式，所选 AI 服务会收到 PDF 文件、Google Drive 链接或已索引的 PDF 文本。网页可能在点击发送前就开始上传附件，请先确认服务和文献是否选对。
 
-## 重要限制
+## 上传限制
 
-Zotero 桌面插件无法稳定地直接控制任意跨域网页 AI 的输入框或文件上传控件。这些网页运行在浏览器自身的安全模型中，DOM 也经常变化。本插件主要自动化 Zotero 侧流程：查找 PDF、准备 PDF 上下文和提示词、复制到剪贴板、打开配置好的网页 AI。
-
-PDF 文件模式依赖目标网页 AI 是否接受粘贴文件。如果需要跨服务稳定的零点击上传，通常需要配合浏览器扩展或本地自动化助手。
+网页布局、登录状态、账号权限和文件大小都可能影响上传。插件会在确认当前 PDF 的附件卡片后填写提示词。能否解析文件取决于 AI 服务。外部浏览器和其他服务仍可能需要系统剪贴板。
 
 ## 安装
 
-从 GitHub 下载当前 XPI：
-
-[zotero-ai-reading-0.4.122.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/main/dist/zotero-ai-reading-0.4.122.xpi)
+macOS 用户请下载 [zotero-ai-reading-0.4.123.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/main/dist/zotero-ai-reading-0.4.123.xpi)。Windows 用户请前往 [Windows 分支](https://github.com/zhonghaoyi/zotero-ai-reading/tree/windows)。
 
 请确认下载到的是 `.xpi` 文件，不是 GitHub 的 `Source code` 压缩包、仓库页面 HTML，或被浏览器自动解压后的文件。Zotero 只能安装 XPI；如果把源码 zip 或错误文件选进 Zotero，可能会显示 `it may be incompatible with this version of Zotero`。
 
@@ -82,16 +78,18 @@ Tools -> Add-ons -> Install Add-on From File...
 也可以从源码构建：
 
 ```bash
-sh scripts/build-xpi.sh
+bash scripts/build-xpi.sh
 ```
 
 生成文件位于：
 
 ```text
-dist/zotero-ai-reading-0.4.122.xpi
+dist/zotero-ai-reading-0.4.123.xpi
 ```
 
 ## 开发安装
+
+在项目根目录运行 `node --test tests/reader-pdf.test.js` 即可进行离线测试。测试使用模拟页面，不会上传文件。
 
 可以通过 Zotero 的 extension proxy 从源码加载插件。先在 Zotero profile 的 `extensions` 目录中创建一个文件，文件名为插件 ID：
 
@@ -121,7 +119,11 @@ zoteroaireading@zhonghaoyi.dev
 
 ## PDF 文件模式
 
-PDF 文件模式是一个独立传输模式。开启自动粘贴时，插件会先粘贴本地 PDF 文件，再粘贴固定 PDF 文件提示词和用户追加提示词。关闭自动粘贴时，PDF 文件会保留在剪贴板中，用户可以手动粘贴。
+在设置中选择「PDF 文件」，开启右侧阅读面板和自动粘贴。插件会等待 ChatGPT、Claude 或 Gemini 的输入框就绪后再添加文件。若未确认附件，请先检查输入框旁是否已有 PDF，没有时再点「粘贴」。恢复历史对话时不会重复上传。如需新开对话，点「重新上传」。
+
+Claude 恢复草稿时，只有提示词仍与模板一致，插件才会替换之前自动添加的 PDF。如果你已编辑草稿，插件会保留附件并暂停上传。请检查草稿，移除旧 PDF 后再点「粘贴」。
+
+关闭自动粘贴时，插件会将 PDF 放入剪贴板以便手动粘贴。
 
 ## 许可证
 

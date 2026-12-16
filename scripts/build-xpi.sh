@@ -14,6 +14,7 @@ zip -X -r "$XPI_PATH" \
   manifest.json \
   bootstrap.js \
   prefs.js \
+  reader-pdf-frame.js \
   zotero-ai-reading.js \
   preferences.xhtml \
   icons/icon.png

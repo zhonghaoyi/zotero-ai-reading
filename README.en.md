@@ -44,10 +44,10 @@ Zotero AI Reading is a Zotero 7+ plugin that sends the selected item's PDF and a
 - Finds the selected item's local PDF attachment.
 - Builds a full prompt from a fixed mode-specific section and an optional saved extra prompt.
 - Supports placeholders such as `{title}`, `{authors}`, and `{pdfText}`.
-- Copies the generated prompt to the clipboard.
+- Fills the prompt in the reader pane and supports manual pasting.
 - Supports ChatGPT, Claude, Grok, Gemini, ChatGLM, DeepSeek, and custom URLs.
 - In Google Drive mode, creates a human-viewable Google Drive URL for PDFs stored under Google Drive for desktop.
-- In PDF file mode, places the local PDF file on the macOS clipboard and can paste the file before the prompt.
+- Attaches PDFs directly in the macOS reader pane for ChatGPT, Claude, and Gemini and shows the attachment status.
 - Can auto-paste into configured http/https web AI pages.
 - Can open the configured web AI in a right-side Zotero reader pane for side-by-side reading.
 - Remembers changed right-pane conversation URLs per PDF and AI service, so reopening the pane can continue the existing conversation.
@@ -57,19 +57,15 @@ Zotero AI Reading is a Zotero 7+ plugin that sends the selected item's PDF and a
 
 ## Privacy
 
-The plugin stores its settings in Zotero preferences on the local machine. It does not contain API keys and does not call a private backend service. PDF content is transferred only through the mode selected by the user: Google Drive link, local PDF file clipboard paste, or Zotero-indexed PDF text clipboard paste.
+Zotero stores settings and conversation links in local preferences. The plugin has no API keys or private backend. Depending on the transfer mode, your chosen service receives the PDF, a Google Drive link, or indexed text. The site can start uploading an attachment before you click Send. Check the service and paper first.
 
-## Important Limitation
+## Upload limits
 
-Desktop Zotero plugins cannot reliably type into or upload files directly inside arbitrary cross-origin web AI pages. Those pages run in the browser's own security model and their DOMs change frequently. This plugin automates the Zotero-side workflow: it finds the PDF, prepares the PDF context and prompt, copies content to the clipboard, and opens the configured web AI page.
-
-PDF file mode depends on the target web AI page accepting pasted files. For reliable zero-click browser upload across services, use this plugin together with a browser extension or local automation helper.
+Page layout, sign-in status, account limits and file size can affect uploads. The plugin checks for the PDF card in the chat before it fills in the prompt. The service determines whether it can read the PDF. External browsers and other providers may still need the system clipboard.
 
 ## Install
 
-Download the current XPI from GitHub:
-
-[zotero-ai-reading-0.4.122.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/main/dist/zotero-ai-reading-0.4.122.xpi)
+For macOS, download [zotero-ai-reading-0.4.123.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/main/dist/zotero-ai-reading-0.4.123.xpi). For Windows, see the [Windows branch](https://github.com/zhonghaoyi/zotero-ai-reading/tree/windows).
 
 Make sure the downloaded file is the `.xpi` file, not GitHub's `Source code` archive, a repository HTML page, or a file automatically unzipped by the browser. Zotero can only install the XPI; selecting a source zip or the wrong downloaded file may show `it may be incompatible with this version of Zotero`.
 
@@ -82,16 +78,18 @@ Tools -> Add-ons -> Install Add-on From File...
 You can also build the XPI locally:
 
 ```bash
-sh scripts/build-xpi.sh
+bash scripts/build-xpi.sh
 ```
 
 The generated file is:
 
 ```text
-dist/zotero-ai-reading-0.4.122.xpi
+dist/zotero-ai-reading-0.4.123.xpi
 ```
 
 ## Development Install
+
+Run the offline reader tests with `node --test tests/reader-pdf.test.js`. They use simulated pages and make no uploads.
 
 You can also load the plugin from source by creating an extension proxy file in your Zotero profile `extensions` directory. The file name should match the plugin ID:
 
@@ -121,7 +119,11 @@ If `{pdfText}` is omitted and the transfer mode includes PDF text, the plugin ap
 
 ## PDF File Mode
 
-PDF file mode is an independent transfer mode. With auto-paste enabled, the plugin pastes the selected local PDF file first, then pastes the fixed PDF-file prompt plus your saved extra prompt. With auto-paste disabled, the PDF file is left on the clipboard for manual paste.
+Enable PDF file mode, the right-side reader pane and auto-paste. ChatGPT, Claude and Gemini wait for the editor to load before attaching the file. Check the attachment card before retrying with **Paste** (粘贴). Reopening a saved conversation skips the upload. Use **Re-upload** (重新上传) to start a new chat.
+
+When Claude restores a draft, the plugin replaces older plugin PDFs only if the prompt still matches your template. If you edited the draft, the plugin keeps the attachments and pauses. Review the draft and remove the previous paper before clicking **Paste** (粘贴).
+
+With auto-paste off, the plugin copies the PDF to the clipboard for manual pasting.
 
 ## License
 

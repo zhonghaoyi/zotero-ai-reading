@@ -8,6 +8,8 @@ var ZoteroAIReading = {
   windowStates: new Map(),
   pasteTimers: [],
   readerPanePastePayloads: new Map(),
+  readerPDFJobs: new WeakMap(),
+  readerPaneRuns: new WeakMap(),
   lastReaderPaneReader: null,
   _menuID: "zotero-ai-reading-menu",
   _usedMenuManager: false,
@@ -495,21 +497,27 @@ var ZoteroAIReading = {
   },
 
   async runFromReader(reader, options = {}) {
+    const pending = this.readerPDFJobs.get(reader);
+    if (pending?.current() && !options.forceNewConversation && pending.aiURL === this.getAIURL() &&
+        this.getTransferMode() === "file") return;
+    const run = {};
+    this.readerPaneRuns.set(reader, run);
+    this.cancelReaderPDFUpload(reader);
     try {
       this.clearPasteTimers();
       let selected = await this.getPDFForReader(reader);
-      let prompt = await this.buildPrompt(selected.item, selected.attachment, selected.pdfPath);
+      if (this.readerPaneRuns.get(reader) !== run) return;
       let aiURL = this.getAIURL();
       let transferMode = this.getTransferMode();
-      let uploadPDFPath = transferMode === "file" ? this.preparePDFUploadPath(selected.pdfPath, selected.attachment) : selected.pdfPath;
       let openedInReaderPane = false;
       let readerPaneResult = null;
 
       if (this.getBoolPref("openAIPage")) {
         if (this.getBoolPref("openInReaderPane")) {
           readerPaneResult = await this.openAIInReaderPane(reader, aiURL, {
-            forceNewConversation: Boolean(options.forceNewConversation)
+            forceNewConversation: Boolean(options.forceNewConversation), run
           });
+          if (this.readerPaneRuns.get(reader) !== run) return;
           openedInReaderPane = Boolean(readerPaneResult?.opened || readerPaneResult === true);
         }
         if (!openedInReaderPane) {
@@ -517,56 +525,48 @@ var ZoteroAIReading = {
         }
       }
 
-      let resumedReaderConversation =
-        openedInReaderPane &&
-        readerPaneResult?.resumed &&
-        !options.forceNewConversation;
-      // Restoring a saved conversation should only reopen it. "重新上传" is the
-      // explicit path that starts fresh and sends the PDF/prompt again.
-      let pasteIntoResumedReaderConversation = false;
-
-      if (!resumedReaderConversation || pasteIntoResumedReaderConversation) {
-        if (transferMode === "file") {
-          this.copyPDFFileToClipboard(uploadPDFPath);
-        }
-        else {
-          this.copyToClipboard(prompt);
-        }
-        if (openedInReaderPane) {
-          this.rememberReaderPanePastePayload(reader, {
-            pdfPath: uploadPDFPath,
-            prompt,
-            transferMode,
-            aiURL
-          });
-        }
-      }
-      else if (openedInReaderPane) {
+      // Reopening a saved conversation must never send the paper a second time.
+      if (openedInReaderPane && readerPaneResult?.resumed && !options.forceNewConversation) {
         this.clearReaderPanePastePayload(reader, aiURL);
+        return;
       }
 
-      if (this.getBoolPref("autoPaste") && this.isAutoPasteTarget(aiURL)) {
-        if (openedInReaderPane) {
-          if (!resumedReaderConversation || pasteIntoResumedReaderConversation) {
-            let pastePayload = {
-              pdfPath: uploadPDFPath,
-              prompt,
-              transferMode,
-              aiURL,
-              forceNewConversation: Boolean(options.forceNewConversation),
-              readerPaneLoadedFresh: Boolean(readerPaneResult?.loadedFresh)
-            };
-            if (this.isChatGLMURL(aiURL)) {
-              this.scheduleReaderPanePasteWhenEditorReady(reader, pastePayload);
-            }
-            else {
-              this.scheduleReaderPanePaste(reader, pastePayload);
-            }
-          }
+      const prompt = await this.buildPrompt(selected.item, selected.attachment, selected.pdfPath);
+      if (this.readerPaneRuns.get(reader) !== run) return;
+      const pdfPath = transferMode === "file" ? this.preparePDFUploadPath(selected.pdfPath, selected.attachment) : selected.pdfPath;
+      const payload = { pdfPath, prompt, transferMode, aiURL };
+      const auto = this.getBoolPref("autoPaste") && this.isAutoPasteTarget(aiURL);
+      if (openedInReaderPane) {
+        this.rememberReaderPanePastePayload(reader, payload);
+        if (transferMode !== "file") this.copyToClipboard(prompt);
+        if (!auto) {
+          if (transferMode === "file") this.copyPDFFileToClipboardAsync(pdfPath);
+          return;
+        }
+        const optionsForPane = {
+          ...payload, forceNewConversation: Boolean(options.forceNewConversation),
+          readerPaneLoadedFresh: Boolean(readerPaneResult?.loadedFresh),
+          previousWindow: readerPaneResult?.previousWindow
+        };
+        if (this.usesReaderPDFUpload(payload)) {
+          await this.uploadReaderPDF(reader, optionsForPane);
         }
         else {
-          this.scheduleAutoPaste(aiURL, { pdfPath: uploadPDFPath, prompt, transferMode });
+          if (transferMode === "file") this.copyPDFFileToClipboard(pdfPath);
+          if (this.isChatGLMURL(aiURL)) this.scheduleReaderPanePasteWhenEditorReady(reader, optionsForPane);
+          else this.scheduleReaderPanePaste(reader, optionsForPane);
         }
+      }
+      else if (auto) {
+        if (transferMode === "file") this.copyPDFFileToClipboard(pdfPath);
+        else this.copyToClipboard(prompt);
+        this.scheduleAutoPaste(aiURL, payload);
+      }
+      else if (transferMode === "file") {
+        this.copyPDFFileToClipboardAsync(pdfPath);
+      }
+      else {
+        this.copyToClipboard(prompt);
       }
     }
     catch (error) {
@@ -764,6 +764,7 @@ var ZoteroAIReading = {
         await reader._initPromise;
       }
       catch (_) {}
+      if (options.run && this.readerPaneRuns.get(reader) !== options.run) return false;
       let rw = reader._iframeWindow;
       let doc = reader._window?.document || reader._iframe?.ownerDocument;
       if (!doc || !rw?.document || !/^https?:\/\//i.test(String(aiURL || ""))) {
@@ -809,6 +810,8 @@ var ZoteroAIReading = {
       pane.setAttribute("data-zai-ai-resumed", resumed ? "true" : "false");
 
       let webView = this.getReaderPaneWebView(pane);
+      const previousWindow = webView?.browsingContext?.currentWindowGlobal?.innerWindowId;
+      this.setReaderPDFStatus(webView, resumed ? "历史对话" : "Web AI", resumed ? "如需新对话，请点击“重新上传”" : "");
       let loadedFresh = false;
       if (webView) {
         loadedFresh = this.loadReaderWebView(webView, targetURL, {
@@ -819,8 +822,14 @@ var ZoteroAIReading = {
       this.lastReaderPaneReader = reader;
       pane.removeAttribute("hidden");
       doc.getElementById(this.getReaderSplitterID(reader))?.removeAttribute("hidden");
-      reader._window?.setTimeout(() => this.focusReaderPaneFrame(reader), 800);
-      return { opened: true, resumed, targetURL, loadedFresh };
+      reader._window?.setTimeout(() => {
+        if (this.getReaderPaneFrameForReader(reader) === webView &&
+            (!options.run || this.readerPaneRuns.get(reader) === options.run) &&
+            (!reader.tabID || !reader._window.Zotero_Tabs || reader._window.Zotero_Tabs.selectedID === reader.tabID)) {
+          this.focusReaderPaneFrame(reader);
+        }
+      }, 800);
+      return { opened: true, resumed, targetURL, loadedFresh, previousWindow: loadedFresh ? previousWindow : null };
     }
     catch (error) {
       this.log("openAIInReaderPane failed: " + (error.stack || error.message || String(error)));
@@ -1036,6 +1045,8 @@ var ZoteroAIReading = {
   },
 
   closeReaderAIPane(reader) {
+    this.readerPaneRuns.delete(reader);
+    this.cancelReaderPDFUpload(reader);
     try {
       let contentAnchor = this.captureReaderContentAnchor(reader);
       let wrapper = this.getReaderChromeWrapper(reader);
@@ -1180,7 +1191,8 @@ var ZoteroAIReading = {
     let left = makeXUL("hbox", "zai-reader-ai-title");
     left.setAttribute("align", "center");
     let badge = makeHTML("span", "zai-reader-ai-badge", "AI");
-    let text = makeHTML("span", "", "Web AI");
+    let text = makeHTML("span", "zai-pdf-status", "Web AI");
+    text.setAttribute("aria-live", "polite");
     left.appendChild(badge);
     left.appendChild(text);
 
@@ -1199,12 +1211,15 @@ var ZoteroAIReading = {
     let paste = makeXUL("button", "");
     paste.setAttribute("label", "粘贴");
     paste.addEventListener("click", () => {
-      this.pasteIntoReaderPane(reader, this.getReaderPanePastePayload(reader));
+      const payload = this.getReaderPanePastePayload(reader, pane.getAttribute("data-zai-ai-base-url"));
+      if (payload) this.pasteIntoReaderPane(reader, payload);
     });
 
     let external = makeXUL("button", "");
     external.setAttribute("label", "外部打开");
     external.addEventListener("click", () => {
+      this.readerPaneRuns.delete(reader);
+      this.cancelReaderPDFUpload(reader);
       let frame = this.getReaderPaneWebView(pane);
       let baseURL = pane?.getAttribute?.("data-zai-ai-base-url") || this.getAIURL();
       let src = this.getWebViewCurrentURL(frame) || frame?.getAttribute("src") || baseURL;
@@ -1213,8 +1228,9 @@ var ZoteroAIReading = {
         this.saveCurrentReaderConversationURL(reader, pane, frame);
       }
       Zotero.launchURL(src);
-      let payload = this.getReaderPanePastePayload(reader);
-      if (!opensSavedConversation && payload && this.getBoolPref("autoPaste") && this.isAutoPasteTarget(src)) {
+      let payload = this.getReaderPanePastePayload(reader, baseURL);
+      if (!opensSavedConversation && payload && this.getURLOrigin(src) === this.getURLOrigin(baseURL) &&
+          this.getBoolPref("autoPaste") && this.isAutoPasteTarget(src)) {
         this.scheduleAutoPaste(src, Object.assign({}, payload, { aiURL: src, delayMs: 0 }));
       }
     });
@@ -1272,7 +1288,7 @@ var ZoteroAIReading = {
 
   loadReaderWebView(webView, aiURL, options = {}) {
     try {
-      if (!options.forceReload && webView.getAttribute("src") === aiURL) {
+      if (!options.forceReload && (webView.getAttribute("data-zai-src") || webView.getAttribute("src")) === aiURL) {
         return false;
       }
       if (options.forceReload) {
@@ -1281,21 +1297,24 @@ var ZoteroAIReading = {
         }
         catch (_) {}
       }
-      webView.setAttribute("src", aiURL);
       if (typeof webView.loadURI === "function") {
         try {
           let principal = Services.scriptSecurityManager?.getSystemPrincipal?.();
           if (principal) {
-            webView.loadURI(aiURL, { triggeringPrincipal: principal });
+            webView.loadURI(Services.io.newURI(aiURL), { triggeringPrincipal: principal });
           }
           else {
-            webView.loadURI(aiURL);
+            webView.loadURI(Services.io.newURI(aiURL));
           }
+          webView.setAttribute("data-zai-src", aiURL);
+          return true;
         }
         catch (error) {
           this.log("loadReaderWebView loadURI fallback: " + (error.stack || error.message || String(error)));
         }
       }
+      webView.setAttribute("src", aiURL);
+      webView.setAttribute("data-zai-src", aiURL);
       return true;
     }
     catch (error) {
@@ -1469,6 +1488,10 @@ var ZoteroAIReading = {
     try {
       let current = new URL(String(url || ""));
       let path = current.pathname.replace(/\/+$/, "") || "/";
+      // Sign-in redirects and account-specific home pages are not conversations.
+      if (current.origin === "https://gemini.google.com") return /^\/(?:u\/\d+\/)?app\/[^/]+$/.test(path);
+      if (current.origin === "https://chatgpt.com") return /\/c\/[^/]+$/.test(path);
+      if (current.origin === "https://claude.ai") return /^\/chat\/[^/]+$/.test(path);
       if (path === "/" || path === "/new" || this.isChatGLMNonConversationURL(current, aiURL)) {
         return false;
       }
@@ -2336,7 +2359,244 @@ var ZoteroAIReading = {
     }
   },
 
+  usesReaderPDFUpload(options) {
+    if (options?.transferMode !== "file" || !options.pdfPath) return false;
+    const origin = this.getURLOrigin(options.aiURL);
+    return ["chatgpt", "gemini", "claude"].some(key => origin === this.getURLOrigin(this.AI_PRESET_URLS[key]));
+  },
+
+  setReaderPDFStatus(frame, label, detail = "") {
+    const status = frame?.parentNode?.querySelector?.(".zai-pdf-status");
+    if (status) {
+      if (status.textContent === label && (status.getAttribute("title") || "") === detail) return;
+      status.textContent = label;
+      // Transient labels must not leave a stale "waiting" tooltip on screen.
+      if (detail) status.setAttribute("title", detail);
+      else status.removeAttribute("title");
+    }
+  },
+
+  cancelReaderPDFUpload(reader) {
+    const job = this.readerPDFJobs.get(reader);
+    this.readerPDFJobs.delete(reader);
+    job?.cancel?.();
+  },
+
+  async readerPDFCommand(job, action, extra = {}) {
+    const { frame, reader, origin, fileName } = job;
+    if (!job.current()) return "cancelled";
+    const url = this.getWebViewCurrentURL(frame);
+    if (this.getURLOrigin(url) !== origin) return job.documentId ? "changed" : "waiting";
+    const path = new URL(url).pathname.replace(/\/+$/, "") || "/";
+    if (!job.paths.includes(path) && !(this.isGeminiURL(url) && /^\/u\/\d+\/app$/.test(path))) {
+      return job.documentId ? "changed" : "waiting";
+    }
+    if (action === "replace" && (!job.claude || !["/", "/new"].includes(path))) return "conflict";
+    if (job.previousWindow && frame.browsingContext?.currentWindowGlobal?.innerWindowId === job.previousWindow) {
+      return "waiting";
+    }
+    const mm = frame.messageManager || frame.frameLoader?.messageManager;
+    if (!mm?.loadFrameScript || !mm.sendAsyncMessage || !mm.addMessageListener) return "waiting";
+
+    const channel = "ZoteroAIReading:ReaderPDF";
+    const reply = channel + ":" + Date.now() + ":" + Math.random();
+    return new Promise(resolve => {
+      let timer;
+      const done = (state) => {
+        try { reader._window.clearTimeout(timer); } catch (_) {}
+        try { mm.removeMessageListener(reply, onReply); } catch (_) {}
+        job.cancel = null;
+        resolve(state);
+      };
+      const onReply = message => {
+        const { state, documentId } = message.data;
+        if (action === "probe" && ["ready", "busy", "attached", "previous"].includes(state)) job.documentId = documentId;
+        done(state);
+      };
+      job.cancel = () => done("cancelled");
+      try {
+        if (job.manager !== mm) {
+          mm.loadFrameScript(this.rootURI + "reader-pdf-frame.js", false);
+          job.manager = mm;
+        }
+        mm.addMessageListener(reply, onReply);
+        timer = reader._window.setTimeout(() => {
+          job.manager = null;
+          done("timeout");
+        }, action === "probe" ? 1000 : 3000);
+        if (action === "paste") this.copyPDFFileToZoteroClipboard(job.pdfPath);
+        mm.sendAsyncMessage(channel, {
+          action, reply, origin, path, documentId: job.documentId, fileName,
+          waitForGemini: job.waitForGemini, chatGPT: job.chatGPT, claude: job.claude, ...extra
+        });
+      }
+      catch (_) {
+        job.manager = null;
+        done("unavailable");
+      }
+    });
+  },
+
+  async uploadReaderPDF(reader, options) {
+    const frame = this.getReaderPaneFrameForReader(reader);
+    if (!frame || this.readerPDFJobs.has(reader)) return;
+    const base = new URL(options.aiURL);
+    const job = {
+      reader, frame, origin: base.origin, aiURL: options.aiURL, pdfPath: options.pdfPath,
+      paths: [base.pathname.replace(/\/+$/, "") || "/"],
+      fileName: this.getFileName(options.pdfPath),
+      previousWindow: options.previousWindow,
+      waitForGemini: Boolean(options.readerPaneLoadedFresh && this.isGeminiURL(base.href)),
+      chatGPT: base.origin === this.getURLOrigin(this.AI_PRESET_URLS.chatgpt),
+      claude: this.isClaudeURL(base.href),
+      current: () => this.readerPDFJobs.get(reader) === job &&
+        frame.isConnected !== false && this.getReaderPaneFrameForReader(reader) === frame
+    };
+    if (job.claude) job.paths.push("/new");
+    this.readerPDFJobs.set(reader, job);
+    const status = (label, detail) => {
+      if (job.current()) this.setReaderPDFStatus(frame, label, detail);
+    };
+    const command = (action, extra) => this.readerPDFCommand(job, action, extra);
+    const active = () => {
+      const selected = reader._window.Zotero_Tabs?.selectedID;
+      return !reader.tabID || !selected || selected === reader.tabID;
+    };
+    const probe = async () => {
+      let result = await command("probe");
+      if (!job.claude || result !== "previous") return result;
+      status("核对旧附件…");
+      const deadline = Date.now() + 5000;
+      while (result === "previous" && job.current() && Date.now() < deadline) {
+        if (!active()) return "inactive";
+        result = await command("replace", { prompt: options.prompt });
+        if (result !== "removing") break;
+        await Zotero.Promise.delay(250);
+        result = await command("probe");
+      }
+      // If Claude did not confirm removal, never stack another file on top.
+      return ["ready", "attached", "busy", "changed", "failed", "inactive"].includes(result) ? result : "conflict";
+    };
+    const started = Date.now();
+    let state = "waiting";
+    try {
+      status("等待输入框", "正在等待网页加载，请确认已登录");
+      while (job.current() && Date.now() - started < 30000) {
+        state = await probe();
+        if (["ready", "busy", "attached", "failed", "changed", "conflict", "inactive"].includes(state)) break;
+        if (state === "restoring") status("核对草稿…");
+        if (state === "preparing") status("等待上传按钮…");
+        await Zotero.Promise.delay(200);
+      }
+      if (!job.current()) return;
+      if (state === "ready") {
+        if (!active()) {
+          status("上传已暂停", "请返回此标签页，点击“粘贴”重试");
+          return;
+        }
+        status("添加 PDF…");
+        let file;
+        try {
+          // Gecko returns a Promise. Only send the resolved File to the remote frame.
+          file = await reader._window.File.createFromFileName(options.pdfPath, { type: "application/pdf" });
+        }
+        catch (_) {}
+        if (!active()) state = "inactive";
+        else state = file ? await command("upload", { file }) : "no-input";
+        // A restored card can arrive during the asynchronous file read.
+        // "previous" is returned before any file event, so check it once more.
+        if (state === "previous") {
+          state = await probe();
+          if (state === "ready" && active()) state = await command("upload", { file });
+          if (state === "previous") state = "conflict";
+        }
+      }
+
+      // Never equate dispatching an event with seeing an attachment. Once the
+      // page shows upload progress, allow it to finish without sending a second copy.
+      const attemptedAt = Date.now();
+      const allowRecovery = job.waitForGemini ||
+        (job.chatGPT && options.readerPaneLoadedFresh && state === "no-input");
+      let sawProgress = state === "busy";
+      let pasted = false;
+      let retryAt = 0;
+      while (job.current() && !["attached", "failed", "changed", "conflict", "inactive"].includes(state) &&
+             Date.now() - attemptedAt < (sawProgress ? 45000 : job.claude ? 30000 : 12000)) {
+        if (!job.documentId) break;
+        const retry = retryAt && Date.now() >= retryAt && state === "ready";
+        // Claude may take several seconds to create its first attachment card.
+        // Use paste only if no file input was used, never as a timed retry.
+        const needsPaste = state === "no-input" || (!job.claude && state === "ready" && Date.now() - attemptedAt >= 2200);
+        status(state === "busy" ? "正在上传…" : retry ? "重试附件…" : "等待附件…");
+        if (!sawProgress && ((!pasted && needsPaste) || retry)) {
+          // Use only the current frame's paste command. "unfocused" is returned
+          // before dispatch, so it is safe to wait briefly for focus here.
+          pasted = true;
+          retryAt = 0;
+          for (let attempt = 0; attempt < 5; attempt++) {
+            if (attempt) await Zotero.Promise.delay(150);
+            if (!job.current()) return;
+            if (!active()) {
+              state = "inactive";
+              break;
+            }
+            frame.focus?.();
+            state = await command("paste");
+            if (state === "previous") {
+              state = await probe();
+              if (state === "ready") continue;
+            }
+            if (state !== "unfocused") break;
+          }
+          if (state === "inactive" || state === "unfocused") break;
+          // A freshly mounted editor can miss its first paste. Retry only after
+          // clean probes, never after progress or an uncertain acknowledgement.
+          // For ChatGPT a direct file assignment already counts as one attempt.
+          if (!retry && allowRecovery && state === "attempted") retryAt = Date.now() + 3000;
+        }
+        else {
+          await Zotero.Promise.delay(200);
+          state = await probe();
+          if (state !== "ready") retryAt = 0;
+        }
+        if (state === "busy") sawProgress = true;
+      }
+      if (!job.current()) return;
+      if (state !== "attached") {
+        if (state === "conflict") status("已保留旧附件", "草稿已修改或旧附件尚未移除。请检查草稿，手动移除旧 PDF 后点击“粘贴”");
+        else if (state === "inactive") status("上传已暂停", "请返回此标签页，点击“粘贴”重试");
+        else if (state === "failed") status("上传失败", "请检查网页中的错误提示，再点击“粘贴”重试");
+        else if (state === "preparing") status("上传按钮未就绪", "请确认 ChatGPT 可添加文件，再点击“粘贴”重试");
+        else if (state === "ready" && !sawProgress) status("未见附件", "请点击“粘贴”重试");
+        else status("未确认 PDF", "请检查登录和附件状态。若没有附件，点击“粘贴”重试");
+        this.log("Reader PDF not confirmed (" + state + "), prompt skipped");
+        return;
+      }
+      let result = "done";
+      if (options.prompt) {
+        // A provider may replace its editor when the attachment preview is mounted.
+        for (let attempt = 0; attempt < 3 && job.current(); attempt++) {
+          if (attempt) await Zotero.Promise.delay(250);
+          result = await command("prompt", { prompt: options.prompt });
+          if (!["waiting", "unfocused", "busy"].includes(result)) break;
+        }
+      }
+      if (result === "done") status("PDF 已附加");
+      else if (result === "draft") status("保留草稿", "PDF 已附加，保留输入框中已有的文字");
+      else status("请检查提示词", "请检查附件和输入框，点击“粘贴”重试");
+    }
+    catch (error) {
+      status("未确认 PDF", "请检查附件后点击“粘贴”重试");
+      this.log("Reader PDF upload failed: " + error);
+    }
+    finally {
+      if (this.readerPDFJobs.get(reader) === job) this.readerPDFJobs.delete(reader);
+    }
+  },
+
   async pasteIntoReaderPane(reader, options = {}) {
+    if (!options) return;
+    if (this.usesReaderPDFUpload(options)) return this.uploadReaderPDF(reader, options);
     try {
       if (reader?._window?.focus) {
         reader._window.focus();
