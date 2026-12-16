@@ -1,4 +1,4 @@
-# Zotero AI Reading
+# Zotero AI Reading (Windows)
 
 <p align="right">
   <strong>中文</strong> | <a href="README.en.md">English</a>
@@ -44,10 +44,10 @@ Zotero AI Reading 是一个 Zotero 7+ 插件，用来把当前选中文献的 PD
 - 自动找到当前选中文献的本地 PDF 附件。
 - 根据固定提示和用户追加提示生成完整提示词。
 - 支持 `{title}`、`{authors}`、`{pdfText}` 等占位符。
-- 自动复制生成的提示词到剪贴板。
+- 在阅读器内自动填写提示词，支持手动粘贴。
 - 支持 ChatGPT、Claude、Grok、Gemini、ChatGLM、DeepSeek 和自定义 URL。
 - Google Drive 模式会为 Google Drive for desktop 下的 PDF 生成可访问链接。
-- PDF 文件模式会把本地 PDF 放到 Windows/macOS 剪贴板，并可先粘贴 PDF、再粘贴提示词。
+- 在 Windows 阅读器面板内向 ChatGPT、Claude 和 Gemini 直接添加 PDF，并显示附件状态。
 - 支持向配置好的 http/https 网页 AI 自动粘贴。
 - 支持在 Zotero 阅读器右侧打开 Web AI 面板，进行左右分栏阅读。
 - 会按 PDF 和 AI 服务记录右侧面板变化后的会话 URL，再次打开时可继续历史对话。
@@ -57,33 +57,35 @@ Zotero AI Reading 是一个 Zotero 7+ 插件，用来把当前选中文献的 PD
 
 ## 隐私
 
-插件设置保存在本机 Zotero 偏好设置中。插件不包含 API key，也不会调用私有后端服务。PDF 内容只会通过用户选择的模式传输：Google Drive 链接、本地 PDF 文件剪贴板粘贴，或 Zotero 已索引的 PDF 文本剪贴板粘贴。
+设置和历史对话链接保存在本机 Zotero 偏好设置中。插件不包含 API 密钥，也没有自建后端。根据传输模式，所选 AI 服务会收到 PDF 文件、Google Drive 链接或已索引的 PDF 文本。网页可能在点击发送前就开始上传附件，请先确认服务和文献是否选对。
 
 ## 重要限制
 
-Zotero 桌面插件无法稳定地直接控制任意跨域网页 AI 的输入框或文件上传控件。这些网页运行在浏览器自身的安全模型中，DOM 也经常变化。本插件主要自动化 Zotero 侧流程：查找 PDF、准备 PDF 上下文和提示词、复制到剪贴板、打开配置好的网页 AI。
-
-PDF 文件模式依赖目标网页 AI 是否接受粘贴文件。如果需要跨服务稳定的零点击上传，通常需要配合浏览器扩展或本地自动化助手。
+网页布局、账号权限和文件大小限制都会影响附件上传。插件根据当前输入框旁的附件状态判断是否可以填写提示词。文件是否能被解析取决于 AI 服务。
+
+外部浏览器、其他 AI 服务以及不支持直接传递文件的旧版运行环境仍可能需要系统剪贴板。请让目标页面保持在前台。
 
 ## 安装
 
-从 GitHub 下载当前 XPI：
+Windows 用户请下载 [zotero-ai-reading-0.4.143.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.143.xpi)。macOS 用户请前往 [main 分支](https://github.com/zhonghaoyi/zotero-ai-reading/tree/main)。
 
-[zotero-ai-reading-0.4.142.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.142.xpi)
+在 Zotero 的插件管理器中打开齿轮菜单，选择「从文件安装插件」，再选择下载的 XPI。
 
-然后在 Zotero 中安装：
-
-```text
-Tools -> Add-ons -> Install Add-on From File...
-```
-
-（可选）从源码构建：
+也可以在项目根目录用 PowerShell 构建安装包。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build-xpi.ps1
 ```
 
-## 开发安装
+## 开发安装
+
+在项目根目录用 Node.js 运行离线回归测试。测试使用模拟页面，不会向 AI 服务上传文件。
+
+```powershell
+node scripts/verify-windows-reader.js
+node scripts/verify-reader-pane-upload.js
+node scripts/verify-windows-send.js
+```
 
 可以通过 Zotero 的 extension proxy 从源码加载插件。先在 Zotero profile 的 `extensions` 目录中创建一个文件，文件名为插件 ID：
 
@@ -113,9 +115,16 @@ zoteroaireading@zhonghaoyi.dev
 
 ## PDF 文件模式
 
-PDF 文件模式是一个独立传输模式。开启自动粘贴时，插件会先粘贴本地 PDF 文件，再粘贴固定 PDF 文件提示词和用户追加提示词。关闭自动粘贴时，PDF 文件会保留在剪贴板中，用户可以手动粘贴。
-
-在 Windows 外部浏览器中使用 ChatGPT 时，请保持目标标签页在前台。插件会等待输入框就绪，粘贴 PDF，并在页面显示附件文件名后填入提示词。如果插件提示未能确认附件，请先检查输入框旁是否已有文件，再决定是否手动粘贴。要在 Zotero 内打开，可勾选“阅读器右侧面板打开”，然后使用条目右键菜单。
+在 Windows 上选择「PDF 文件」，勾选「阅读器右侧面板打开」和「打开网页后自动粘贴」，然后用阅读器的 AI 按钮或条目右键菜单打开面板。关闭自动粘贴时，插件会把 PDF 放入剪贴板。
+
+在支持直接传递文件的 Zotero 环境中，插件会等待 ChatGPT、Claude 或 Gemini 的输入框就绪。确认当前 PDF 的附件后，插件才会填写提示词，并保留已有草稿。外部粘贴延迟设置不影响这个流程。
+
+- 若提示需要登录，请在面板内登录，回到对话页后点「粘贴」。
+- 若提示未确认附件，请先检查输入框旁是否已有 PDF。没有附件时再点「粘贴」重试。
+- 若页面显示当前 PDF 仍在处理中，插件会继续等待约一分钟，不会自动重复添加文件。
+- 恢复历史对话时不会重复上传。需要在新对话中添加同一篇文献时，点「重新上传」。
+
+在 Windows 外部浏览器中使用 ChatGPT 时，请保持目标标签页在前台。插件会等待输入框就绪，粘贴 PDF，并在确认附件文件名后填入提示词。
 
 ## 许可证
 

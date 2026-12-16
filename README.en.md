@@ -1,4 +1,4 @@
-# Zotero AI Reading
+# Zotero AI Reading (Windows)
 
 <p align="right">
   <a href="README.md">中文</a> | <strong>English</strong>
@@ -44,10 +44,10 @@ Zotero AI Reading is a Zotero 7+ plugin that sends the selected item's PDF and a
 - Finds the selected item's local PDF attachment.
 - Builds a full prompt from a fixed mode-specific section and an optional saved extra prompt.
 - Supports placeholders such as `{title}`, `{authors}`, and `{pdfText}`.
-- Copies the generated prompt to the clipboard.
+- Fills the prompt in the reader pane and supports manual pasting.
 - Supports ChatGPT, Claude, Grok, Gemini, ChatGLM, DeepSeek, and custom URLs.
 - In Google Drive mode, creates a human-viewable Google Drive URL for PDFs stored under Google Drive for desktop.
-- In PDF file mode, places the local PDF file on the Windows/macOS clipboard and can paste the file before the prompt.
+- Attaches PDFs directly in the Windows reader pane for ChatGPT, Claude, and Gemini and shows attachment status.
 - Can auto-paste into configured http/https web AI pages.
 - Can open the configured web AI in a right-side Zotero reader pane for side-by-side reading.
 - Remembers changed right-pane conversation URLs per PDF and AI service, so reopening the pane can continue the existing conversation.
@@ -57,33 +57,35 @@ Zotero AI Reading is a Zotero 7+ plugin that sends the selected item's PDF and a
 
 ## Privacy
 
-The plugin stores its settings in Zotero preferences on the local machine. It does not contain API keys and does not call a private backend service. PDF content is transferred only through the mode selected by the user: Google Drive link, local PDF file clipboard paste, or Zotero-indexed PDF text clipboard paste.
+Zotero stores settings and saved conversation links in local preferences. The plugin has no API keys or private backend. Depending on your transfer mode, the selected AI service receives a PDF file, a Google Drive link, or indexed PDF text. The site may start uploading an attachment before you click Send. Check the selected service and paper first.
 
 ## Important Limitation
 
-Desktop Zotero plugins cannot reliably type into or upload files directly inside arbitrary cross-origin web AI pages. Those pages run in the browser's own security model and their DOMs change frequently. This plugin automates the Zotero-side workflow: it finds the PDF, prepares the PDF context and prompt, copies content to the clipboard, and opens the configured web AI page.
-
-PDF file mode depends on the target web AI page accepting pasted files. For reliable zero-click browser upload across services, use this plugin together with a browser extension or local automation helper.
+Page layout, account permissions, and file size limits can affect uploads. The plugin checks the attachment shown in the current composer before filling the prompt. The AI service determines whether it can parse the PDF.
+
+External browsers, other AI services, and older Zotero runtimes may still need the system clipboard. Keep the target page in the foreground.
 
 ## Install
 
-Download the current XPI from GitHub:
+For Windows, download [zotero-ai-reading-0.4.143.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.143.xpi). For macOS, see the [main branch](https://github.com/zhonghaoyi/zotero-ai-reading/tree/main).
 
-[zotero-ai-reading-0.4.142.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.142.xpi)
+Open the gear menu in Zotero’s plugin manager, choose **Install Plugin From File**, and select the downloaded XPI.
 
-Then install it from Zotero:
-
-```text
-Tools -> Add-ons -> Install Add-on From File...
-```
-
-(Optional) Build from source:
+To build the package from source, run this PowerShell command in the project root.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build-xpi.ps1
 ```
 
-## Development Install
+## Development Install
+
+Run the offline regression tests with Node.js from the project root. They use simulated pages and do not upload files to AI services.
+
+```powershell
+node scripts/verify-windows-reader.js
+node scripts/verify-reader-pane-upload.js
+node scripts/verify-windows-send.js
+```
 
 You can also load the plugin from source by creating an extension proxy file in your Zotero profile `extensions` directory. The file name should match the plugin ID:
 
@@ -113,9 +115,16 @@ If `{pdfText}` is omitted and the transfer mode includes PDF text, the plugin ap
 
 ## PDF File Mode
 
-PDF file mode is an independent transfer mode. With auto-paste enabled, the plugin pastes the selected local PDF file first, then pastes the fixed PDF-file prompt plus your saved extra prompt. With auto-paste disabled, the PDF file is left on the clipboard for manual paste.
-
-When sending a PDF to ChatGPT in an external Windows browser, keep the target tab in the foreground. The plugin waits for the composer, pastes the PDF, and inserts the prompt after the attachment filename appears. If attachment confirmation times out, check the composer before pasting the file manually. To use Zotero instead, enable the right-side reader pane and use the item context menu.
+On Windows, select PDF file mode and enable the right-side reader pane and auto-paste. Open the pane with the reader’s AI button or the item context menu. If you turn off auto-paste, the plugin puts the PDF on the clipboard for manual pasting.
+
+On compatible Zotero runtimes, the plugin waits for the ChatGPT, Claude, or Gemini composer, checks for the current PDF attachment, and fills the prompt while preserving existing drafts. The external paste delay does not affect this workflow.
+
+- If the pane asks you to sign in, sign in there, return to the chat, and click **Paste** (粘贴).
+- If attachment confirmation times out, check the composer first. Click **Paste** only if the PDF is missing.
+- If the site shows the matching file is still processing, the plugin waits up to about one more minute without attaching it again.
+- Reopening a saved conversation skips the upload. Click **Re-upload** (重新上传) to start a new conversation with the same PDF.
+
+When using ChatGPT in an external Windows browser, keep the target tab in the foreground. The plugin waits for the composer, pastes the PDF, and inserts the prompt after confirming the attachment filename.
 
 ## License
 

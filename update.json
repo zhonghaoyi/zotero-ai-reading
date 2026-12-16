@@ -3,9 +3,9 @@
     "zoteroaireading@zhonghaoyi.dev": {
       "updates": [
         {
-          "version": "0.4.142",
-          "update_link": "https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.142.xpi",
-          "update_hash": "sha256:46bf624131de497abc7700eefab3ea9cd0f6a5b2ef83b98676ef7c525853514a",
+          "version": "0.4.143",
+          "update_link": "https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.143.xpi",
+          "update_hash": "sha256:920c9c91281c7ec7628f52f0b413f3335e32fbd814f7e656a75df180bfbf8672",
           "applications": {
             "zotero": {
               "strict_min_version": "7.0",

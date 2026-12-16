@@ -8,6 +8,7 @@ var ZoteroAIReading = {
   windowStates: new Map(),
   pasteTimers: [],
   readerPanePastePayloads: new Map(),
+  readerPDFJobs: new WeakMap(),
   lastReaderPaneReader: null,
   _menuID: "zotero-ai-reading-menu",
   _usedMenuManager: false,
@@ -832,75 +833,46 @@ var ZoteroAIReading = {
         }
       }
 
-      let resumedReaderConversation =
-        openedInReaderPane &&
-        readerPaneResult?.resumed &&
-        !options.forceNewConversation;
-      // Restoring a saved conversation should only reopen it. "重新上传" is the
-      // explicit path that starts fresh and sends the PDF/prompt again.
-      let pasteIntoResumedReaderConversation = false;
-
-      if (resumedReaderConversation && !pasteIntoResumedReaderConversation) {
+      // Only the explicit restart action resends a saved conversation's PDF.
+      if (openedInReaderPane && readerPaneResult?.resumed && !options.forceNewConversation) {
+        this.readerPDFJobs.delete(reader);
         this.clearReaderPanePastePayload(reader, aiURL);
+        this.setReaderPDFStatus(reader, "已恢复历史对话。如需新对话，请点「重新上传」。");
         return;
       }
 
       let prompt = await this.buildPrompt(selected.item, selected.attachment, selected.pdfPath);
-      let uploadPDFPath = transferMode === "file" ? this.preparePDFUploadPath(selected.pdfPath, selected.attachment) : selected.pdfPath;
       let shouldAutoPaste = this.getBoolPref("autoPaste") && this.isAutoPasteTarget(aiURL);
+      // Supported composers accept a File with an alias. Only clipboard
+      // transfers need a physical copy with that name.
+      let directFile = openedInReaderPane && shouldAutoPaste && this.useDirectReaderFile(aiURL, transferMode);
+      let uploadPDFPath = transferMode === "file" && !directFile
+        ? this.preparePDFUploadPath(selected.pdfPath, selected.attachment)
+        : selected.pdfPath;
 
-      if (!resumedReaderConversation || pasteIntoResumedReaderConversation) {
-        if (openedInReaderPane) {
-          this.rememberReaderPanePastePayload(reader, {
-            pdfPath: uploadPDFPath,
-            prompt,
-            transferMode,
-            aiURL
-          });
-          if (transferMode === "file" && !shouldAutoPaste) {
-            this.copyPDFFileToClipboardAsync(uploadPDFPath);
-          }
-          else if (transferMode !== "file") {
-            this.copyToClipboard(prompt);
-          }
-        }
-        else if (!shouldAutoPaste) {
-          if (transferMode === "file") {
-            this.copyPDFFileToClipboardAsync(uploadPDFPath);
-          }
-          else {
-            this.copyToClipboard(prompt);
-          }
-        }
+      let payload = { pdfPath: uploadPDFPath, prompt, transferMode, aiURL };
+      if (openedInReaderPane) {
+        this.rememberReaderPanePastePayload(reader, payload);
       }
-      else if (openedInReaderPane) {
-        this.clearReaderPanePastePayload(reader, aiURL);
-      }
-
-      if (shouldAutoPaste) {
-        if (openedInReaderPane) {
-          if (!resumedReaderConversation || pasteIntoResumedReaderConversation) {
-            let pastePayload = {
-              pdfPath: uploadPDFPath,
-              prompt,
-              transferMode,
-              aiURL,
-              forceNewConversation: Boolean(options.forceNewConversation),
-              readerPaneLoadedFresh: Boolean(readerPaneResult?.loadedFresh)
-            };
-            // Always wait until the web AI editor is actually ready before pasting.
-            // The old fixed-delay scheduleReaderPanePaste path fired ~150ms after the
-            // pane opened (file mode), before chatgpt.com finished loading, so the
-            // automatic PDF upload silently missed and only the manual paste button
-            // (clicked after the page had loaded) worked. Polling for editor readiness,
-            // the same path ChatGLM already used, makes click-AI auto-upload land for
-            // ChatGPT/Claude/DeepSeek/Grok/custom targets too.
-            this.scheduleReaderPanePasteWhenEditorReady(reader, pastePayload);
-          }
+      if (!shouldAutoPaste) {
+        if (transferMode === "file") {
+          this.copyPDFFileToClipboardAsync(uploadPDFPath);
         }
         else {
-          this.scheduleAutoPaste(aiURL, { pdfPath: uploadPDFPath, prompt, transferMode, useCurrentConversation: !shouldOpenAIPage });
+          this.copyToClipboard(prompt);
         }
+        return;
+      }
+      if (openedInReaderPane) {
+        if (transferMode !== "file") this.copyToClipboard(prompt);
+        this.scheduleReaderPanePasteWhenEditorReady(reader, {
+          ...payload,
+          forceNewConversation: Boolean(options.forceNewConversation),
+          readerPaneLoadedFresh: Boolean(readerPaneResult?.loadedFresh)
+        });
+      }
+      else {
+        this.scheduleAutoPaste(aiURL, { ...payload, useCurrentConversation: !shouldOpenAIPage });
       }
     }
     catch (error) {
@@ -1115,6 +1087,12 @@ var ZoteroAIReading = {
       this.scheduleReaderContentAnchorRestore(reader, contentAnchor);
 
       let savedConversationURL = this.getSavedReaderConversationURL(reader, aiURL);
+      let webView = this.getReaderPaneWebView(pane);
+      let currentURL = this.getWebViewCurrentURL(webView);
+      if (this.getReaderFileSite(aiURL) && this.isSaveableConversationURL(currentURL, aiURL)) {
+        savedConversationURL = currentURL;
+        webView.setAttribute("data-zai-src", currentURL);
+      }
       let forceUserNewConversation = Boolean(options.forceNewConversation);
       if (forceUserNewConversation) {
         this.clearSavedReaderConversationURL(reader, aiURL);
@@ -1131,13 +1109,23 @@ var ZoteroAIReading = {
       pane.setAttribute("data-zai-ai-target-url", targetURL);
       pane.setAttribute("data-zai-ai-resumed", resumed ? "true" : "false");
 
-      let webView = this.getReaderPaneWebView(pane);
+      let switchingService = currentURL && this.getURLOrigin(currentURL) !== this.getURLOrigin(aiURL);
+      if ((forceUserNewConversation || switchingService) && webView && this.getReaderFileSite(aiURL)) {
+        // Never let an editor or login page in the previous document win the readiness race.
+        let replacement = this.createReaderWebView(doc);
+        webView.replaceWith(replacement);
+        webView = replacement;
+      }
       let loadedFresh = false;
       if (webView) {
         loadedFresh = this.loadReaderWebView(webView, targetURL, {
           forceReload: forceUserNewConversation || (this.isChatGLMURL(aiURL) && forceFreshConversation)
         });
         this.activateReaderPaneWebView(webView);
+        if (loadedFresh) {
+          this.readerPDFJobs.delete(reader);
+          this.setReaderPDFStatus(reader, "");
+        }
       }
 
       this.lastReaderPaneReader = reader;
@@ -1360,6 +1348,7 @@ var ZoteroAIReading = {
   },
 
   closeReaderAIPane(reader) {
+    this.readerPDFJobs.delete(reader);
     try {
       let contentAnchor = this.captureReaderContentAnchor(reader);
       let wrapper = this.getReaderChromeWrapper(reader);
@@ -1523,13 +1512,21 @@ var ZoteroAIReading = {
     let paste = makeXUL("button", "");
     paste.setAttribute("label", "粘贴");
     paste.addEventListener("click", () => {
-      this.pasteIntoReaderPane(reader, this.getReaderPanePastePayload(reader));
+      let payload = this.getReaderPanePastePayload(reader, pane.getAttribute("data-zai-ai-base-url"));
+      if (payload) {
+        this.pasteIntoReaderPane(reader, payload);
+      }
+      else {
+        this.setReaderPDFStatus(reader, "没有可粘贴的内容。请点「重新上传」开启新对话。");
+      }
     });
 
     let external = makeXUL("button", "");
     external.setAttribute("label", "外部打开");
     external.addEventListener("click", () => {
       this.clearPasteTimers();
+      this.readerPDFJobs.delete(reader);
+      this.setReaderPDFStatus(reader, "");
       let frame = this.getReaderPaneWebView(pane);
       let baseURL = pane?.getAttribute?.("data-zai-ai-base-url") || this.getAIURL();
       let src = this.getWebViewCurrentURL(frame) || frame?.getAttribute("src") || baseURL;
@@ -1538,9 +1535,14 @@ var ZoteroAIReading = {
         this.saveCurrentReaderConversationURL(reader, pane, frame);
       }
       Zotero.launchURL(src);
-      let payload = this.getReaderPanePastePayload(reader);
-      if (!opensSavedConversation && payload && this.getBoolPref("autoPaste") && this.isAutoPasteTarget(src)) {
-        this.scheduleAutoPaste(src, Object.assign({}, payload, { aiURL: src, delayMs: 0 }));
+      let payload = this.getReaderPanePastePayload(reader, baseURL);
+      // A sign-in redirect must never receive an automatic clipboard paste.
+      let sameService = this.getURLOrigin(src) === this.getURLOrigin(baseURL);
+      if (sameService && !this.isReaderSignInURL(src) && !opensSavedConversation
+        && payload && this.getBoolPref("autoPaste") && this.isAutoPasteTarget(src)) {
+        let pdfPath = this.useDirectReaderFile(payload.aiURL, payload.transferMode)
+          ? this.preparePDFUploadPath(payload.pdfPath, reader._item) : payload.pdfPath;
+        this.scheduleAutoPaste(src, { ...payload, pdfPath, aiURL: src, delayMs: 0 });
       }
     });
 
@@ -1562,7 +1564,11 @@ var ZoteroAIReading = {
 
     let frame = this.createReaderWebView(doc);
 
+    let status = makeHTML("div", "zai-reader-pdf-status");
+    status.setAttribute("role", "status");
+    status.hidden = true;
     pane.appendChild(header);
+    pane.appendChild(status);
     pane.appendChild(frame);
     return pane;
   },
@@ -1819,6 +1825,12 @@ var ZoteroAIReading = {
     try {
       let current = new URL(String(url || ""));
       let path = current.pathname.replace(/\/+$/, "") || "/";
+      let site = this.getReaderFileSite(aiURL);
+      if (site === "chatgpt") return /\/c\/[^/]+$/i.test(path);
+      if (site === "claude") return /^\/chat\/[^/]+$/i.test(path);
+      if (site === "gemini") {
+        return /^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)\/[^/]+$/i.test(path);
+      }
       if (path === "/" || path === "/new" || this.isChatGLMNonConversationURL(current, aiURL)) {
         return false;
       }
@@ -2127,6 +2139,7 @@ var ZoteroAIReading = {
         ".zai-reader-ai-header{min-height:42px;padding:0 10px;border-bottom:1px solid var(--fill-quarternary,rgba(128,128,128,.25));}",
         ".zai-reader-ai-title{gap:8px;font-weight:650;font-size:13px;white-space:nowrap;}",
         ".zai-reader-ai-badge{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;background:#2563eb;color:#fff;font-size:11px;font-weight:800;}",
+        ".zai-reader-pdf-status{padding:5px 12px;font-size:12px;line-height:1.5;overflow-wrap:anywhere;background:var(--fill-quinary,rgba(128,128,128,.10));}",
         ".zai-reader-ai-actions{gap:6px;}",
         ".zai-reader-ai-actions button{min-height:24px;font-size:12px;}",
         ".zai-reader-ai-frame,.zai-reader-ai-browser{display:block!important;flex:1 1 auto!important;width:100%;height:100%;min-width:0;min-height:0;border:0;background:#fff;pointer-events:auto!important;position:relative!important;z-index:21!important;}",
@@ -2570,6 +2583,18 @@ var ZoteroAIReading = {
     return parts[parts.length - 1] || String(path || "");
   },
 
+  getPDFUploadName(pdfPath, attachment = null) {
+    let stablePart = [
+      attachment?.libraryID || attachment?.library?.libraryID || "",
+      attachment?.key || attachment?.id || this.hashStringForFilename(pdfPath)
+    ].join("-");
+    stablePart = String(stablePart || "")
+      .replace(/[^A-Za-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48) || this.hashStringForFilename(pdfPath);
+    return "zotero-ai-reading-" + stablePart + ".pdf";
+  },
+
   preparePDFUploadPath(pdfPath, attachment = null) {
     try {
       let source = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
@@ -2583,16 +2608,7 @@ var ZoteroAIReading = {
         tempDir.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
       }
 
-      let stablePart = [
-        attachment?.libraryID || attachment?.library?.libraryID || "",
-        attachment?.key || attachment?.id || this.hashStringForFilename(pdfPath)
-      ].join("-");
-      stablePart = String(stablePart || "")
-        .replace(/[^A-Za-z0-9_-]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 48) || this.hashStringForFilename(pdfPath);
-      let safeName = "zotero-ai-reading-" + stablePart + ".pdf";
-
+      let safeName = this.getPDFUploadName(pdfPath, attachment);
       let target = tempDir.clone();
       target.append(safeName);
       if (target.exists()) {
@@ -2722,8 +2738,180 @@ var ZoteroAIReading = {
     this.pasteTimers.push(timer);
   },
 
+  getReaderFileSite(url) {
+    // Match the full HTTPS origin, including the port, before handing off a File.
+    switch (this.getURLOrigin(url)) {
+      case "https://chatgpt.com":
+      case "https://www.chatgpt.com":
+      case "https://chat.openai.com":
+        return "chatgpt";
+      case "https://claude.ai":
+      case "https://www.claude.ai":
+        return "claude";
+      case "https://gemini.google.com":
+        return "gemini";
+      default:
+        return "";
+    }
+  },
+
+  isReaderSignInURL(url) {
+    try {
+      let current = new URL(url);
+      return current.hostname === "accounts.google.com"
+        || /^\/(?:u\/\d+\/)?(?:login|sign-?in|sign-?up|auth|oauth|onboarding)(?:\/|$)/i.test(current.pathname);
+    }
+    catch (_) {
+      return false;
+    }
+  },
+
+  useDirectReaderFile(aiURL, mode) {
+    return mode === "file" && this.isWindows() && !!this.getReaderFileSite(aiURL)
+      && typeof File !== "undefined" && typeof File.createFromFileName === "function";
+  },
+
+  setReaderPDFStatus(reader, text) {
+    let frame = this.getReaderPaneFrameForReader(reader);
+    let status = frame?.parentNode?.querySelector?.(".zai-reader-pdf-status");
+    if (status) {
+      status.textContent = text;
+      status.hidden = !text;
+    }
+  },
+
+  async sendReaderPDF(reader, { pdfPath, prompt, aiURL }) {
+    let site = this.getReaderFileSite(aiURL);
+    let frame = this.getReaderPaneFrameForReader(reader);
+    if (!site || !frame || !pdfPath || this.readerPDFJobs.get(reader)?.frame === frame) {
+      return true;
+    }
+    let name = { chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini" }[site];
+    let job = { frame };
+    this.readerPDFJobs.set(reader, job);
+    let active = () => this.readerPDFJobs.get(reader) === job && this.getReaderPaneFrameForReader(reader) === frame;
+    let started = Date.now();
+    let status = (message, stage) => {
+      if (!active()) return;
+      this.setReaderPDFStatus(reader, message);
+      this.log(name + " reader PDF: " + stage + " (" + (Date.now() - started) + " ms)");
+    };
+    try {
+      status("正在等待 " + name + " 输入框…", "waiting for editor");
+      let result, target, file;
+      let inputWaitStart = null;
+      while (active() && Date.now() - started < 30000) {
+        let url = this.getReaderPaneURL(reader);
+        if (this.isReaderSignInURL(url) && (this.getReaderFileSite(url) === site
+          || (site === "gemini" && this.getURLOrigin(url) === "https://accounts.google.com"))) {
+          result = { reason: "login" };
+          break;
+        }
+        if (this.getReaderFileSite(url) === site) {
+          target = { site, origin: this.getURLOrigin(url) };
+          let state = await this.getReaderPaneEditorState(reader, 1700, 5, target);
+          if (!active()) return true;
+          if (state.reason === "login" || state.reason === "disabled") {
+            result = state;
+            break;
+          }
+          if (state.ready && this.getURLOrigin(this.getReaderPaneURL(reader)) === target.origin) {
+            // The remote Gecko process cannot open a Windows file by path.
+            // Clone a file-backed Blob only after the intended editor is ready.
+            if (!file) {
+              file = await File.createFromFileName(pdfPath, {
+                name: this.getPDFUploadName(pdfPath, reader._item), type: "application/pdf"
+              });
+              if (!file.size) throw new Error("Empty PDF");
+            }
+            if (!active()) return true;
+            if (this.getURLOrigin(this.getReaderPaneURL(reader)) !== target.origin) continue;
+            let preferPaste = frame._zaiUnconfirmedFile === file.name;
+            result = await this.uploadPDFFileIntoReaderPaneByDOM(reader, "", true, {
+              file, target, preferPaste,
+              allowPaste: preferPaste || (inputWaitStart !== null && Date.now() - inputWaitStart >= 800)
+            });
+            if (result.reason === "no-input") {
+              inputWaitStart ??= Date.now();
+            }
+            else if (result.reason !== "not-ready") {
+              break;
+            }
+          }
+        }
+        await Zotero.Promise.delay(200);
+      }
+      if (!active()) return true;
+      if (result?.reason === "login") {
+        status("请先登录 " + name + "，回到对话页后点「粘贴」。", "sign-in required");
+        return true;
+      }
+      if (result?.reason === "disabled") {
+        status(name + " 当前未开放文件上传，请检查账号和所选模式。", "file control disabled");
+        return true;
+      }
+      if (!result || result.reason === "not-ready" || result.reason === "no-input") {
+        status("输入框未就绪，请检查登录状态，页面加载后点「粘贴」。", "editor timeout");
+        return true;
+      }
+      if (!result.ok && result.reason !== "timeout") {
+        status("PDF 未附上，请检查页面后点「粘贴」重试。", result.reason);
+        return true;
+      }
+      status("正在确认 PDF 附件…", result.reason);
+      // Some sites immediately clear input.files, others leave it set even on
+      // failure. Only the current composer's attachment counts.
+      let attachment = result.reason === "attached" ? { attached: true }
+        : await this.getReaderPaneAttachmentState(reader, file.name, 8000, target, () => {
+          status(name + " 正在处理 PDF，完成后将自动填写提示词。", "upload in progress");
+        });
+      if (!active()) return true;
+      if (attachment.reason === "uploading") {
+        status(name + " 仍在处理 PDF，处理完后可点「粘贴」。", "upload still pending");
+        return true;
+      }
+      if (attachment.reason === "failed") {
+        status(name + " 显示附件上传失败，请检查文件大小和格式后重试。", "attachment rejected");
+        return true;
+      }
+      frame._zaiUnconfirmedFile = !attachment.attached && result.reason === "input-selected" ? file.name : "";
+      if (!attachment.attached) {
+        status("未确认 PDF 附件，暂未填写提示词。若没有附件，请点「粘贴」重试。", "attachment not confirmed");
+        return true;
+      }
+      status("已看到 PDF 附件，正在填写提示词…", "attachment visible");
+      let guard = { ...target, fileName: file.name };
+      let textResult = prompt ? await this.insertReaderPaneTextAndVerify(reader, prompt, guard) : { ok: true };
+      if (!active()) return true;
+      if (textResult.reason === "text-not-retained" && site !== "chatgpt") {
+        // A controlled editor can reset itself after the attachment renders.
+        // Retry just the prompt, in a still-empty composer with the same file.
+        textResult = await this.insertReaderPaneTextAndVerify(reader, prompt, { ...guard, preferPaste: true });
+      }
+      if (textResult.ok) {
+        status("输入框已显示 PDF 附件。", "ready");
+      }
+      else if (textResult.reason === "draft-present" || textResult.reason === "user-edited") {
+        status("已保留你的草稿，未覆盖输入框。", "draft preserved");
+      }
+      else {
+        status("未确认提示词，请检查附件和输入框中的草稿。", "prompt not confirmed");
+      }
+    }
+    catch (error) {
+      status("无法添加 PDF，请检查本地文件和页面后点「粘贴」重试。", error.name || "failed");
+    }
+    finally {
+      if (this.readerPDFJobs.get(reader) === job) this.readerPDFJobs.delete(reader);
+    }
+    return true;
+  },
+
   scheduleReaderPanePasteWhenEditorReady(reader, options = {}) {
     let targetReader = reader || this.lastReaderPaneReader;
+    if (this.useDirectReaderFile(options.aiURL, options.transferMode)) {
+      return this.sendReaderPDF(targetReader, options);
+    }
     let startedAt = Date.now();
     let isChatGLM = this.isChatGLMURL(options.aiURL);
     let isFreshGLMPage = isChatGLM && (options.forceNewConversation || options.readerPaneLoadedFresh);
@@ -2788,16 +2976,15 @@ var ZoteroAIReading = {
   },
 
   async pasteIntoSpecialReaderPane(reader, options = {}) {
+    if (this.useDirectReaderFile(options.aiURL, options.transferMode)) {
+      return this.sendReaderPDF(reader, options);
+    }
     if (this.shouldUseChatGLMReaderPaneClipboard(reader, options)) {
       return this.pasteIntoChatGLMReaderPane(reader, options);
     }
 
     if (this.shouldUseLegacyReaderPanePaste(reader, options)) {
       return this.pasteIntoLegacyReaderPane(reader, options);
-    }
-
-    if (this.shouldUseGeminiReaderPanePaste(reader, options)) {
-      return this.pasteIntoGeminiReaderPane(reader, options);
     }
 
     if (!options.prompt) {
@@ -2824,7 +3011,9 @@ var ZoteroAIReading = {
           let attachmentDetected =
             await this.waitForReaderPanePDFAttachment(reader, options.pdfPath, attachmentTimeout);
           if (!attachmentDetected) {
-            this.log("PDF input accepted but attachment chip was not detected; continuing with prompt after upload settle wait");
+            this.log("PDF attachment not confirmed; prompt paste skipped to avoid text-only state");
+            this.setReaderPDFStatus(reader, "未确认 PDF 附件，请检查输入框后再重试。");
+            return true;
           }
         }
         if (!uploaded) {
@@ -2868,8 +3057,7 @@ var ZoteroAIReading = {
     }
 
     if (options.transferMode === "file" && options.pdfPath) {
-      // Claude, DeepSeek, and Gemini all worked through this sequence in 0.4.136.
-      // Keep it isolated from ChatGPT's newer DOM-first upload flow.
+      // Compatibility path for DeepSeek and runtimes without the parent File API.
       await this.waitForReaderPaneEditorReady(reader, 2500, 10);
       let alreadyAttached =
         !options.forceNewConversation &&
@@ -2938,32 +3126,7 @@ var ZoteroAIReading = {
     }
   },
 
-  pasteIntoGeminiReaderPane(reader, options = {}) {
-    try {
-      if (!options.prompt) {
-        return false;
-      }
-
-      let aiURL = options.aiURL || this.getReaderPaneURL(reader) || this.getAIURL();
-      let profile = this.getPasteProfile(aiURL, Object.assign({}, options, { readerPaneReader: reader }));
-
-      if (options.transferMode === "file" && options.pdfPath) {
-        if (!this.pastePDFFileClipboardIntoClaudeReaderPane(reader, options.pdfPath)) {
-          return false;
-        }
-        this.pasteTextIntoReaderPaneEditorOrClipboard(reader, options.prompt, profile.promptPasteDelay || 6500);
-        return true;
-      }
-
-      return this.pasteTextIntoReaderPaneEditorOrClipboard(reader, options.prompt, 600);
-    }
-    catch (error) {
-      this.log("pasteIntoGeminiReaderPane failed: " + (error.stack || error.message || String(error)));
-      return false;
-    }
-  },
-
-  uploadPDFFileIntoReaderPaneByDOM(reader, pdfPath, returnDetails = false) {
+  uploadPDFFileIntoReaderPaneByDOM(reader, pdfPath, returnDetails = false, delivery = null) {
     return new Promise((resolve) => {
       let settled = false;
       let done = (result) => {
@@ -3006,15 +3169,13 @@ var ZoteroAIReading = {
           done(message?.data || { ok: false, reason: "empty-reply" });
         };
         timeoutTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
-        timeoutTimer.initWithCallback(() => done({ ok: false, reason: "timeout" }), 22000, Ci.nsITimer.TYPE_ONE_SHOT);
+        timeoutTimer.initWithCallback(() => done({ ok: false, reason: "timeout" }), delivery ? 2500 : 22000, Ci.nsITimer.TYPE_ONE_SHOT);
         messageManager.addMessageListener(replyName, onReply);
         let scriptURL =
           "data:application/javascript;charset=utf-8," +
           encodeURIComponent(this.getReaderPanePDFDOMUploadFrameScript(requestName, replyName));
         messageManager.loadFrameScript(scriptURL, false);
-        messageManager.sendAsyncMessage(requestName, {
-          pdfPath: String(pdfPath || "")
-        });
+        messageManager.sendAsyncMessage(requestName, delivery || { pdfPath: String(pdfPath || "") });
       }
       catch (error) {
         this.log("uploadPDFFileIntoReaderPaneByDOM failed: " + (error.stack || error.message || String(error)));
@@ -3040,10 +3201,15 @@ var ZoteroAIReading = {
     }
   },
 
-  waitForReaderPanePDFAttachment(reader, pdfPath, timeoutMs = 6000) {
+  async waitForReaderPanePDFAttachment(reader, pdfPath, timeoutMs = 6000) {
+    let result = await this.getReaderPaneAttachmentState(reader, pdfPath, timeoutMs);
+    return Boolean(result.attached);
+  },
+
+  getReaderPaneAttachmentState(reader, pdfPath, timeoutMs, target = null, onProgress = null) {
     return new Promise((resolve) => {
       let settled = false;
-      let done = (ok) => {
+      let done = (result) => {
         if (settled) {
           return;
         }
@@ -3056,7 +3222,7 @@ var ZoteroAIReading = {
           messageManager?.removeMessageListener?.(replyName, onReply);
         }
         catch (_) {}
-        resolve(Boolean(ok));
+        resolve(result || { attached: false });
       };
 
       let frame = null;
@@ -3076,7 +3242,16 @@ var ZoteroAIReading = {
         let requestName = "ZoteroAIReading:DetectPDFAttachment:" + Date.now() + ":" + Math.random();
         replyName = requestName + ":Done";
         onReply = (message) => {
-          done(Boolean(message?.data?.attached));
+          if (target && message?.data?.pending) {
+            // A matching tile has appeared. Extend only this transfer, never a
+            // missing attachment, and let the same frame continue monitoring it.
+            timeoutTimer.cancel();
+            timeoutTimer.initWithCallback(() => done({ attached: false, reason: "uploading" }),
+              60000, Ci.nsITimer.TYPE_ONE_SHOT);
+            onProgress?.();
+            return;
+          }
+          done(message?.data);
         };
         let effectiveTimeoutMs = Math.max(1000, Number(timeoutMs) || 6000);
         let probeAttempts = Math.max(0, Math.min(64, Math.ceil(effectiveTimeoutMs / 250) - 1));
@@ -3089,6 +3264,7 @@ var ZoteroAIReading = {
         messageManager.loadFrameScript(scriptURL, false);
         messageManager.sendAsyncMessage(requestName, {
           fileName: this.getFileName(pdfPath),
+          target,
           attempts: probeAttempts
         });
       }
@@ -3097,20 +3273,6 @@ var ZoteroAIReading = {
         done(false);
       }
     });
-  },
-
-  pastePDFFileClipboardIntoClaudeReaderPane(reader, pdfPath) {
-    try {
-      return this.pastePDFFileClipboardIntoFocusedReaderPaneNow(reader, pdfPath, (ok) => {
-        if (!ok) {
-          this.log("Reader pane PDF clipboard paste did not complete");
-        }
-      });
-    }
-    catch (error) {
-      this.log("pastePDFFileClipboardIntoClaudeReaderPane failed: " + (error.stack || error.message || String(error)));
-      return false;
-    }
   },
 
   pastePDFFileClipboardIntoReaderPaneAndWait(reader, pdfPath) {
@@ -3320,26 +3482,13 @@ var ZoteroAIReading = {
     }
   },
 
-  shouldUseClaudeReaderPaneClipboard(reader, options = {}) {
-    if (!options.prompt) {
-      return false;
-    }
-    let aiURL = options.aiURL || this.getReaderPaneURL(reader) || this.getAIURL();
-    return this.isClaudeURL(aiURL);
-  },
-
   shouldUseLegacyReaderPanePaste(reader, options = {}) {
     if (!options.prompt) {
       return false;
     }
     let aiURL = options.aiURL || this.getReaderPaneURL(reader) || this.getAIURL();
-    return this.isClaudeURL(aiURL) || this.isDeepSeekURL(aiURL) || this.isGeminiURL(aiURL);
-  },
-
-  shouldUseGeminiReaderPanePaste(reader, options = {}) {
-    void reader;
-    void options;
-    return false;
+    return !this.useDirectReaderFile(aiURL, options.transferMode)
+      && (this.isClaudeURL(aiURL) || this.isDeepSeekURL(aiURL) || this.isGeminiURL(aiURL));
   },
 
   shouldUseChatGLMReaderPaneClipboard(reader, options = {}) {
@@ -3382,10 +3531,15 @@ var ZoteroAIReading = {
     });
   },
 
-  insertTextIntoReaderPaneEditor(reader, text) {
+  async insertTextIntoReaderPaneEditor(reader, text) {
+    let result = await this.insertReaderPaneTextAndVerify(reader, text);
+    return Boolean(result.ok);
+  },
+
+  insertReaderPaneTextAndVerify(reader, text, guard = null) {
     return new Promise((resolve) => {
       let settled = false;
-      let done = (ok) => {
+      let done = (result) => {
         if (settled) {
           return;
         }
@@ -3398,7 +3552,7 @@ var ZoteroAIReading = {
           messageManager?.removeMessageListener?.(replyName, onReply);
         }
         catch (_) {}
-        resolve(Boolean(ok));
+        resolve(result || { ok: false, reason: "no-reply" });
       };
 
       let frame = null;
@@ -3418,7 +3572,7 @@ var ZoteroAIReading = {
         let requestName = "ZoteroAIReading:InsertEditorText:" + Date.now() + ":" + Math.random();
         replyName = requestName + ":Done";
         onReply = (message) => {
-          done(Boolean(message?.data?.ok));
+          done(message?.data);
         };
         timeoutTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
         timeoutTimer.initWithCallback(() => done(false), 7500, Ci.nsITimer.TYPE_ONE_SHOT);
@@ -3427,7 +3581,7 @@ var ZoteroAIReading = {
           "data:application/javascript;charset=utf-8," +
           encodeURIComponent(this.getReaderPaneTextInsertFrameScript(requestName, replyName));
         messageManager.loadFrameScript(scriptURL, false);
-        messageManager.sendAsyncMessage(requestName, { text: String(text || "") });
+        messageManager.sendAsyncMessage(requestName, { text: String(text || ""), guard });
       }
       catch (error) {
         this.log("insertTextIntoReaderPaneEditor failed: " + (error.stack || error.message || String(error)));
@@ -3610,10 +3764,15 @@ var ZoteroAIReading = {
     });
   },
 
-  waitForReaderPaneEditorReady(reader, timeoutMs = 5000, attempts = 20) {
+  async waitForReaderPaneEditorReady(reader, timeoutMs = 5000, attempts = 20) {
+    let state = await this.getReaderPaneEditorState(reader, timeoutMs, attempts);
+    return Boolean(state.ready);
+  },
+
+  getReaderPaneEditorState(reader, timeoutMs, attempts, target = null) {
     return new Promise((resolve) => {
       let settled = false;
-      let done = (ready) => {
+      let done = (state) => {
         if (settled) {
           return;
         }
@@ -3626,7 +3785,7 @@ var ZoteroAIReading = {
           messageManager?.removeMessageListener?.(replyName, onReply);
         }
         catch (_) {}
-        resolve(Boolean(ready));
+        resolve(state || { ready: false });
       };
 
       let frame = null;
@@ -3646,14 +3805,14 @@ var ZoteroAIReading = {
         let requestName = "ZoteroAIReading:WaitEditor:" + Date.now() + ":" + Math.random();
         replyName = requestName + ":Ready";
         onReply = (message) => {
-          done(Boolean(message?.data?.ready));
+          done(message?.data);
         };
         timeoutTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
         timeoutTimer.initWithCallback(() => done(false), Math.max(300, Number(timeoutMs) || 5000), Ci.nsITimer.TYPE_ONE_SHOT);
         messageManager.addMessageListener(replyName, onReply);
         let scriptURL =
           "data:application/javascript;charset=utf-8," +
-          encodeURIComponent(this.getReaderPaneEditorReadyFrameScript(requestName, replyName, attempts));
+          encodeURIComponent(this.getReaderPaneEditorReadyFrameScript(requestName, replyName, attempts, target));
         messageManager.loadFrameScript(scriptURL, false);
         messageManager.sendAsyncMessage(requestName, {});
       }
@@ -3662,6 +3821,127 @@ var ZoteroAIReading = {
         done(false);
       }
     });
+  },
+
+  getReaderComposerHelpers() {
+    return String.raw`
+  function composerBlocked(target) {
+    if (content.location.origin !== target.origin) return "";
+    const doc = content.document;
+    if (target.site === "claude") {
+      if (/^\/(?:login|sign-?in|auth)(?:\/|$)/i.test(content.location.pathname)
+          || doc.querySelector("[data-testid='login-with-google'],[data-testid='login-use-another-account']")) {
+        return "login";
+      }
+    }
+    if (target.site === "gemini") {
+      // Gemini renders the editor and several enabled hidden file inputs even
+      // when its public Files action is disabled for a signed-out visitor.
+      if (doc.querySelector("body.viewer-signed-out, .signed-out-buttons, .capabilities-disclaimer.signed-out, [data-test-id='sign-out-banner']")) {
+        return "login";
+      }
+      const filesButton = doc.querySelector("input-area-v2 images-files-uploader button:not([data-test-id*='hidden'])");
+      if (filesButton && (filesButton.disabled || filesButton.getAttribute("aria-disabled") === "true")) return "disabled";
+    }
+    return "";
+  }
+
+  function composerEditor(target) {
+    const doc = content.document;
+    if (content.location.origin !== target.origin || doc.readyState === "loading") return null;
+    const selectors = {
+      chatgpt: [
+        "#prompt-textarea", "form .ProseMirror[contenteditable='true']",
+        "[data-testid='composer'] [contenteditable='true']", "form textarea"
+      ],
+      claude: [
+        "[data-testid='chat-input'][contenteditable='true']", "[data-testid='chat-input'] [contenteditable='true']",
+        ".ProseMirror[contenteditable='true']", "textarea[data-testid='chat-input']"
+      ],
+      gemini: [
+        "rich-textarea .ql-editor[contenteditable='true']", "rich-textarea [contenteditable='true']",
+        "input-area-v2 [role='textbox'][contenteditable='true']", ".ql-editor[role='textbox'][contenteditable='true']"
+      ]
+    };
+    for (const selector of selectors[target.site] || []) {
+      for (const editor of doc.querySelectorAll(selector)) {
+        if ((editor.isContentEditable || editor.tagName === "TEXTAREA")
+            && !editor.disabled && !editor.readOnly && !editor.closest("[inert],[aria-disabled='true'],[aria-hidden='true']")
+            && !editor.closest("article,[data-message-author-role],[data-testid='user-message'],[role='search']")
+            && isVisible(editor)) return editor;
+      }
+    }
+    return null;
+  }
+
+  function composerRoot(editor, site) {
+    if (site === "gemini") {
+      return editor.closest("input-area-v2, input-area") || editor.closest("input-container, .input-area, form")
+        || editor.closest("rich-textarea")?.parentElement || editor.parentElement;
+    }
+    if (site === "claude") {
+      const root = editor.closest("[data-testid='chat-input-container'],[data-testid='composer'],form");
+      if (root) return root;
+      // Claude can put files next to the ProseMirror wrapper instead of inside it.
+      // Stop before the surrounding chat transcript.
+      let parent = editor.parentElement;
+      for (let i = 0; parent && i < 7; i++, parent = parent.parentElement) {
+        if (parent.matches("body,main,[role='main']") ||
+            parent.querySelector("[data-testid='user-message'],[data-testid='conversation-turn']")) break;
+        if (parent.querySelector("input[type='file'],[data-testid*='file-thumbnail'],[data-testid*='attachment'],button[aria-label*='Add files' i],button[aria-label*='Attach' i]")) return parent;
+      }
+      return editor.parentElement;
+    }
+    return editor.closest("form, [data-testid='composer'], [data-type='unified-composer']")
+      || editor.closest("#thread-bottom-container") || editor.parentElement;
+  }
+
+  function composerAttachmentState(editor, fileName, site) {
+    if (!editor || !fileName) return "missing";
+    const root = composerRoot(editor, site);
+    if (!root) return "missing";
+    const stem = fileName.toLowerCase().replace(/\.pdf$/, "");
+    // Check only the active composer. A past message or a draft that quotes
+    // this paper's name is not proof that the PDF is attached to the new turn.
+    const cardSelector = "uploader-file-preview,file-preview,file-chip,[data-file-id],[data-attachment-id],[data-testid*='attachment'],[data-testid*='file-thumbnail'],[data-test-id*='file-preview'],[class*='file-chip']";
+    const selector = "div,span,button,a,[title],[aria-label],[aria-describedby],[data-filename],[data-file-name],[data-test-id*='file'],[data-testid*='file']," + cardSelector;
+    for (const el of root.querySelectorAll(selector)) {
+      if (el.contains(editor) || editor.contains(el) || el.closest("[data-message-author-role],article,[role='alert'],[data-testid='user-message'],[aria-hidden='true']")) continue;
+      const parts = [el.getAttribute("title"), el.getAttribute("aria-label"), el.getAttribute("data-filename"),
+        el.getAttribute("data-file-name"), el.innerText || el.textContent];
+      // Gemini's compact layout displays just “PDF”. The filename lives in
+      // an external tooltip referenced by this particular preview tile.
+      const geminiTile = site === "gemini" && el.closest("uploader-file-preview, .file-preview-container");
+      if (geminiTile) {
+        const ids = [el.getAttribute("aria-describedby"), el.getAttribute("aria-labelledby")].join(" ");
+        for (const id of ids.split(/\s+/).filter(Boolean)) {
+          parts.push(el.ownerDocument.getElementById(id)?.textContent);
+        }
+      }
+      const label = parts.join(" ").toLowerCase();
+      if (!label.includes(stem) || !isVisible(el)) continue;
+      // An outer wrapper also contains the filename. It cannot tell whether
+      // the nested file is still uploading or has failed.
+      if (!geminiTile && site !== "chatgpt" && el.querySelector(cardSelector)) continue;
+      const card = el.closest(cardSelector) || geminiTile || el.parentElement;
+      const context = card && !card.contains(editor) ? card.innerText || card.textContent : "";
+      if (/failed|unsupported|too large|cannot upload|error|上传失败|不支持|过大|无法上传|超出限制/i.test(label + " " + context)) {
+        return site === "chatgpt" ? "missing" : "failed";
+      }
+      if (site !== "chatgpt" && card && !card.contains(editor)) {
+        const progress = card.querySelector("[role='progressbar'],progress,mat-progress-spinner,[aria-busy='true']");
+        if (card.matches("[data-state='failed'],[data-state='error']")) return "failed";
+        if (card.matches("[aria-busy='true'],[data-state='uploading']") || (progress && isVisible(progress))) return "uploading";
+      }
+      return "attached";
+    }
+    return "missing";
+  }
+
+  function composerAttachment(editor, fileName, site) {
+    return composerAttachmentState(editor, fileName, site) === "attached";
+  }
+`;
   },
 
   getReaderPanePDFDOMUploadFrameScript(messageName, replyName) {
@@ -4201,6 +4481,67 @@ var ZoteroAIReading = {
     return nsFile;
   }
 
+  ${this.getReaderComposerHelpers()}
+
+  function composerFileInputs(editor, site) {
+    if (site === "chatgpt") return findFileInputs();
+    const root = composerRoot(editor, site);
+    const eligible = input => !input.disabled && acceptsPDF(input)
+      && !input.closest("fieldset[disabled],[inert],[aria-disabled='true']");
+    const inputs = Array.from(root?.querySelectorAll("input[type='file']") || []).filter(eligible);
+    if (!inputs.length && site === "claude") {
+      // Some Claude layouts mount the file picker separately from the editor.
+      const standalone = Array.from(content.document.querySelectorAll("input[type='file']")).filter(input =>
+        eligible(input) && !input.closest("form,article,dialog,[role='dialog'],[data-testid='user-message']"));
+      const picker = standalone.find(input => input.getAttribute("data-testid") === "file-upload");
+      if (picker) return [picker];
+      if (standalone.length === 1) return standalone;
+    }
+    const rank = input => scoreFileInput(input)
+      + (site === "gemini" && input.closest("images-files-uploader") ? 100 : 0);
+    return inputs.sort((a, b) => rank(b) - rank(a));
+  }
+
+  function attachReaderFile({ file, target, allowPaste, preferPaste }) {
+    const blocked = composerBlocked(target);
+    if (blocked) return { ok: false, reason: blocked };
+    const editor = composerEditor(target);
+    if (!editor) return { ok: false, reason: "not-ready" };
+    const existing = composerAttachmentState(editor, file.name, target.site);
+    if (existing !== "missing") return { ok: true, reason: existing };
+    const form = editor.closest("form");
+    for (const input of preferPaste ? [] : composerFileInputs(editor, target.site)) {
+      if (input.form && input.form !== form) continue;
+      try {
+        input.mozSetFileArray([file]);
+      }
+      catch (_) {
+        try {
+          const transfer = createDataTransfer(file);
+          if (!transfer) continue;
+          input.files = transfer.files;
+        }
+        catch (_) { continue; }
+      }
+      if (input.files?.[0]?.name !== file.name) continue;
+      dispatchInputEvents(input);
+      return { ok: true, reason: "input-selected" };
+    }
+    if (!allowPaste) return { ok: false, reason: "no-input" };
+    // Firefox creates an empty clipboardData for a synthetic paste. Supply
+    // a content-owned FileList, scoped to this single event (no OS clipboard).
+    const input = content.document.createElement("input");
+    input.type = "file";
+    input.mozSetFileArray([file]);
+    const event = new content.ClipboardEvent("paste", { bubbles: true, cancelable: true, composed: true });
+    const data = event.clipboardData;
+    data.items.add(file);
+    Object.defineProperty(data.wrappedJSObject || data, "files", { value: input.files });
+    focusEditor(editor);
+    editor.dispatchEvent(event);
+    return { ok: true, reason: "paste-dispatched" };
+  }
+
   function dispatchInputEvents(input) {
     for (const type of ["input", "change"]) {
       try {
@@ -4625,6 +4966,17 @@ var ZoteroAIReading = {
 
   addMessageListener(messageName, function onMessage(message) {
     removeMessageListener(messageName, onMessage);
+    if (message.data?.file) {
+      let result;
+      try {
+        result = attachReaderFile(message.data);
+      }
+      catch (_) {
+        result = { ok: false, reason: "file-dispatch-failed" };
+      }
+      sendAsyncMessage(replyName, result);
+      return;
+    }
     waitAndUpload(String(message && message.data && message.data.pdfPath || ""), 16);
   });
 })();
@@ -5184,16 +5536,23 @@ var ZoteroAIReading = {
     return false;
   }
 
-  function waitForAttachment(fileName, attemptsLeft) {
-    if (hasAttachment(fileName)) {
-      sendAsyncMessage(replyName, { attached: true });
+  ${this.getReaderComposerHelpers()}
+
+  function waitForAttachment(fileName, attemptsLeft, target, processing = false) {
+    const reason = target ? composerAttachmentState(composerEditor(target), fileName, target.site)
+      : (hasAttachment(fileName) ? "attached" : "missing");
+    if (reason === "uploading" && !processing) {
+      sendAsyncMessage(replyName, { pending: true });
+      processing = true;
+      attemptsLeft = 65;
+    }
+    if (attemptsLeft > 0 && (processing ? reason === "uploading" : reason === "missing")) {
+      // Check promptly for small PDFs, then once per second for large ones.
+      const delay = processing && attemptsLeft <= 57 ? 1000 : 250;
+      content.setTimeout(() => waitForAttachment(fileName, attemptsLeft - 1, target, processing), delay);
       return;
     }
-    if (attemptsLeft > 0) {
-      content.setTimeout(() => waitForAttachment(fileName, attemptsLeft - 1), 250);
-      return;
-    }
-    sendAsyncMessage(replyName, { attached: false });
+    sendAsyncMessage(replyName, { attached: reason === "attached", reason });
   }
 
   addMessageListener(messageName, function onMessage(message) {
@@ -5202,7 +5561,7 @@ var ZoteroAIReading = {
     const attempts = Number.isFinite(requestedAttempts)
       ? Math.max(0, Math.min(64, Math.floor(requestedAttempts)))
       : 64;
-    waitForAttachment(String(message && message.data && message.data.fileName || ""), attempts);
+    waitForAttachment(String(message && message.data && message.data.fileName || ""), attempts, message.data?.target);
   });
 })();
 `;
@@ -5491,12 +5850,12 @@ var ZoteroAIReading = {
       return false;
     }
     const tag = String(editor.tagName || "").toLowerCase();
-    const current = tag === "textarea" || tag === "input" ? editor.value : editor.textContent;
+    const current = tag === "textarea" || tag === "input" ? editor.value : (editor.innerText || editor.textContent);
     const expected = normalizeText(text);
     return Boolean(expected) && normalizeText(current).includes(expected);
   }
 
-  function insertText(editor, text) {
+  function insertText(editor, text, guard) {
     focusEditor(editor);
     const tag = String(editor.tagName || "").toLowerCase();
     if (tag === "textarea" || tag === "input") {
@@ -5513,6 +5872,30 @@ var ZoteroAIReading = {
       selection.addRange(range);
     }
     catch (_) {}
+    if (guard?.site === "claude" && /[\\r\\n]/.test(text)) {
+      // ProseMirror folds newlines in insertText. Use text nodes to escape all
+      // prompt content and make one editor transaction for all paragraphs.
+      try {
+        const paragraphs = text.split(/\\r\\n?|\\n/).map(line => {
+          const p = content.document.createElement("p");
+          if (line) p.textContent = line;
+          else p.appendChild(content.document.createElement("br"));
+          return p.outerHTML;
+        }).join("");
+        if (content.document.execCommand("insertHTML", false, paragraphs)) return true;
+      }
+      catch (_) {}
+    }
+    if (guard?.preferPaste) {
+      try {
+        const event = new content.ClipboardEvent("paste", {
+          bubbles: true, cancelable: true, composed: true, dataType: "text/plain", data: text
+        });
+        if (event.clipboardData?.getData("text/plain") && !editor.dispatchEvent(event)) return true;
+        if (editorContainsText(editor, text)) return true;
+      }
+      catch (_) {}
+    }
     try {
       if (content.document.execCommand("insertText", false, text)) {
         return true;
@@ -5531,30 +5914,52 @@ var ZoteroAIReading = {
     }
   }
 
-  function waitAndInsert(text, attemptsLeft) {
-    const editor = findEditor();
+  ${this.getReaderComposerHelpers()}
+
+  function waitAndInsert(text, attemptsLeft, guard) {
+    const editor = guard ? composerEditor(guard) : findEditor();
+    if (guard && (composerBlocked(guard) || !composerAttachment(editor, guard.fileName, guard.site))) {
+      sendAsyncMessage(replyName, { ok: false, reason: "attachment-missing" });
+      return false;
+    }
     if (editor) {
       if (editorContainsText(editor, text)) {
         sendAsyncMessage(replyName, { ok: true, reason: "already-present" });
         return true;
       }
-      if (!insertText(editor, text)) {
+      if (guard && normalizeText(editor.isContentEditable ? editor.textContent : editor.value).replace(/[\\u200B\\uFEFF]/g, "")) {
+        sendAsyncMessage(replyName, { ok: false, reason: "draft-present" });
+        return false;
+      }
+      if (!insertText(editor, text, guard)) {
         sendAsyncMessage(replyName, { ok: false, reason: "insert-failed" });
         return false;
       }
+      // Only record whether the user intervened during the two readbacks.
+      // No input data is retained and no listener survives verification.
+      let edited = false;
+      const onEdit = () => { edited = true; };
+      const trackEdit = guard && guard.site !== "chatgpt" && !guard.preferPaste;
+      if (trackEdit) editor.addEventListener("beforeinput", onEdit, { once: true });
+      const finish = result => {
+        if (trackEdit) editor.removeEventListener("beforeinput", onEdit);
+        if (edited && !result.ok) result.reason = "user-edited";
+        sendAsyncMessage(replyName, result);
+      };
       content.setTimeout(() => {
-        const firstEditor = findEditor() || editor;
+        const firstEditor = guard ? composerEditor(guard) : findEditor() || editor;
         if (!editorContainsText(firstEditor, text)) {
-          sendAsyncMessage(replyName, { ok: false, reason: "text-not-retained" });
+          finish({ ok: false, reason: "text-not-retained" });
           return;
         }
         // Controlled editors such as Claude's ProseMirror may restore framework
         // state after a short-lived DOM mutation. Require a second, later readback
         // before treating a synthetic insert as successful.
         content.setTimeout(() => {
-          const stableEditor = findEditor() || firstEditor;
-          const stable = editorContainsText(stableEditor, text);
-          sendAsyncMessage(replyName, {
+          const stableEditor = guard ? composerEditor(guard) : findEditor() || firstEditor;
+          const stable = editorContainsText(stableEditor, text)
+            && (!guard || composerAttachment(stableEditor, guard.fileName, guard.site));
+          finish({
             ok: stable,
             reason: stable ? "verified-stable" : "text-not-retained"
           });
@@ -5563,7 +5968,7 @@ var ZoteroAIReading = {
       return true;
     }
     if (attemptsLeft > 0) {
-      content.setTimeout(() => waitAndInsert(text, attemptsLeft - 1), 250);
+      content.setTimeout(() => waitAndInsert(text, attemptsLeft - 1, guard), 250);
       return true;
     }
     sendAsyncMessage(replyName, { ok: false });
@@ -5572,13 +5977,13 @@ var ZoteroAIReading = {
 
   addMessageListener(messageName, function onMessage(message) {
     removeMessageListener(messageName, onMessage);
-    waitAndInsert(String(message && message.data && message.data.text || ""), 20);
+    waitAndInsert(String(message && message.data && message.data.text || ""), 20, message.data?.guard);
   });
 })();
 `;
   },
 
-  getReaderPaneEditorReadyFrameScript(messageName, replyName, attempts = 20) {
+  getReaderPaneEditorReadyFrameScript(messageName, replyName, attempts = 20, target = null) {
     return `
 (function() {
   const messageName = ${JSON.stringify(messageName)};
@@ -5772,10 +6177,18 @@ var ZoteroAIReading = {
     }
   }
 
+  ${this.getReaderComposerHelpers()}
+
+  const target = ${JSON.stringify(target)};
   function waitForEditor(attemptsLeft) {
-    const editor = findEditor();
+    const blocked = target && composerBlocked(target);
+    if (blocked) {
+      sendAsyncMessage(replyName, { ready: false, reason: blocked });
+      return false;
+    }
+    const editor = target ? composerEditor(target) : findEditor();
     if (editor) {
-      focusEditor(editor);
+      if (!target) focusEditor(editor);
       sendAsyncMessage(replyName, { ready: true });
       return true;
     }
