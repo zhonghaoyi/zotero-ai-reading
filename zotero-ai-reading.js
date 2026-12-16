@@ -2800,6 +2800,8 @@ var ZoteroAIReading = {
       status("正在等待 " + name + " 输入框…", "waiting for editor");
       let result, target, file;
       let inputWaitStart = null;
+      let previousCards = null;
+      let removalStart = 0;
       while (active() && Date.now() - started < 30000) {
         let url = this.getReaderPaneURL(reader);
         if (this.isReaderSignInURL(url) && (this.getReaderFileSite(url) === site
@@ -2809,7 +2811,7 @@ var ZoteroAIReading = {
         }
         if (this.getReaderFileSite(url) === site) {
           target = { site, origin: this.getURLOrigin(url) };
-          let state = await this.getReaderPaneEditorState(reader, 1700, 5, target);
+          let state = await this.getReaderPaneEditorState(reader, 1700, 5, { ...target, waitForMount: !file });
           if (!active()) return true;
           if (state.reason === "login" || state.reason === "disabled") {
             result = state;
@@ -2826,13 +2828,25 @@ var ZoteroAIReading = {
             }
             if (!active()) return true;
             if (this.getURLOrigin(this.getReaderPaneURL(reader)) !== target.origin) continue;
+            const selected = reader._window?.Zotero_Tabs?.selectedID;
+            if (reader.tabID && selected && selected !== reader.tabID) {
+              status("请返回此标签页，点「粘贴」重试。", "inactive tab");
+              return true;
+            }
             let preferPaste = frame._zaiUnconfirmedFile === file.name;
             result = await this.uploadPDFFileIntoReaderPaneByDOM(reader, "", true, {
-              file, target, preferPaste,
+              file, target, preferPaste, previousCards, prompt: site === "claude" ? prompt : "",
               allowPaste: preferPaste || (inputWaitStart !== null && Date.now() - inputWaitStart >= 800)
             });
-            if (result.reason === "no-input") {
-              inputWaitStart ??= Date.now();
+            if (result.reason === "removing") {
+              if (previousCards === null) removalStart = Date.now();
+              previousCards = result.remaining;
+              if (Date.now() - removalStart >= 5000) break;
+              status("正在核对 Claude 草稿中的旧附件…", "checking previous attachment");
+            }
+            else if (result.reason === "no-input") {
+              // The stable-editor checks already waited for the picker to mount.
+              inputWaitStart ??= Date.now() - (state.stableMs || 0);
             }
             else if (result.reason !== "not-ready") {
               break;
@@ -2842,6 +2856,10 @@ var ZoteroAIReading = {
         await Zotero.Promise.delay(200);
       }
       if (!active()) return true;
+      if (result?.reason === "conflict" || result?.reason === "removing") {
+        status("已保留旧附件。请检查草稿，手动移除旧 PDF 后点「粘贴」。", "draft protected");
+        return true;
+      }
       if (result?.reason === "login") {
         status("请先登录 " + name + "，回到对话页后点「粘贴」。", "sign-in required");
         return true;
@@ -2862,7 +2880,7 @@ var ZoteroAIReading = {
       // Some sites immediately clear input.files, others leave it set even on
       // failure. Only the current composer's attachment counts.
       let attachment = result.reason === "attached" ? { attached: true }
-        : await this.getReaderPaneAttachmentState(reader, file.name, 8000, target, () => {
+        : await this.getReaderPaneAttachmentState(reader, file.name, site === "claude" ? 16000 : 8000, target, () => {
           status(name + " 正在处理 PDF，完成后将自动填写提示词。", "upload in progress");
         });
       if (!active()) return true;
@@ -3846,6 +3864,18 @@ var ZoteroAIReading = {
     return "";
   }
 
+  function uploadDisabled(site) {
+    if (site === "claude") return false;
+    const buttons = content.document.querySelectorAll("button[aria-label],button[data-testid],#composer-plus-btn");
+    for (const button of buttons) {
+      const hint = [button.id, button.getAttribute("aria-label"), button.getAttribute("data-testid")].join(" ");
+      if (!/composer-plus-btn|add (?:files|photos|attachments)|upload|attach files|添加(?:文件|照片|附件)|上传|上傳|新增檔案/i.test(hint)
+          || button.closest("aside,nav,[inert],[aria-hidden='true']") || !isVisible(button)) continue;
+      return button.disabled || button.getAttribute("aria-disabled") === "true";
+    }
+    return false;
+  }
+
   function composerEditor(target) {
     const doc = content.document;
     if (content.location.origin !== target.origin || doc.readyState === "loading") return null;
@@ -3901,6 +3931,13 @@ var ZoteroAIReading = {
     const root = composerRoot(editor, site);
     if (!root) return "missing";
     const stem = fileName.toLowerCase().replace(/\.pdf$/, "");
+    if (site === "chatgpt") {
+      for (const el of root.querySelectorAll("[role='status'],[aria-live],.sr-only")) {
+        const label = (el.textContent || "").toLowerCase();
+        if (label.includes(stem) && /processing|uploading|正在处理|处理中|正在上传|正在處理/.test(label) &&
+            !el.closest("[hidden],[aria-hidden='true'],[contenteditable='true'],article")) return "uploading";
+      }
+    }
     // Check only the active composer. A past message or a draft that quotes
     // this paper's name is not proof that the PDF is attached to the new turn.
     const cardSelector = "uploader-file-preview,file-preview,file-chip,[data-file-id],[data-attachment-id],[data-testid*='attachment'],[data-testid*='file-thumbnail'],[data-test-id*='file-preview'],[class*='file-chip']";
@@ -3936,6 +3973,35 @@ var ZoteroAIReading = {
       return "attached";
     }
     return "missing";
+  }
+
+  // Only touch the plugin's own named PDF cards in Claude's new-chat draft.
+  // A changed prompt, a stale button or a missing confirmation stops replacement.
+  function reconcileClaudeDraft(editor, fileName, prompt, previousCards) {
+    if (!["/", "/new", "/new/"].includes(content.location.pathname)) return null;
+    const root = composerRoot(editor, "claude");
+    if (!root) return null;
+    const extra = [];
+    let current = false;
+    for (const button of root.querySelectorAll("button[aria-label],button[title],[role='button'][aria-label]")) {
+      const label = (button.getAttribute("aria-label") || button.getAttribute("title") || "").trim();
+      const match = /^(?:remove|移除|删除|刪除)\s*(zotero-ai-reading-\d+-[a-z0-9]{8}\.pdf)$/i.exec(label);
+      if (!match || button.closest("article,aside,nav,[role='dialog'],[aria-hidden='true'],[hidden],[inert],[contenteditable='true']")) continue;
+      const rect = button.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      if (!current && match[1].toLowerCase() === fileName.toLowerCase()) current = true;
+      else extra.push(button);
+    }
+    if (!extra.length) return null;
+    const clean = value => (value || "").normalize("NFC").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
+    if (!clean(prompt) || clean(editor.value || editor.innerText || editor.textContent) !== clean(prompt)) {
+      return { ok: false, reason: "conflict" };
+    }
+    const button = extra[0];
+    if ((previousCards === null || extra.length < previousCards) && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
+      button.click();
+    }
+    return { ok: false, reason: "removing", remaining: extra.length };
   }
 
   function composerAttachment(editor, fileName, site) {
@@ -4502,11 +4568,15 @@ var ZoteroAIReading = {
     return inputs.sort((a, b) => rank(b) - rank(a));
   }
 
-  function attachReaderFile({ file, target, allowPaste, preferPaste }) {
+  function attachReaderFile({ file, target, allowPaste, preferPaste, prompt, previousCards }) {
     const blocked = composerBlocked(target);
     if (blocked) return { ok: false, reason: blocked };
     const editor = composerEditor(target);
-    if (!editor) return { ok: false, reason: "not-ready" };
+    if (!editor || uploadDisabled(target.site)) return { ok: false, reason: "not-ready" };
+    if (target.site === "claude") {
+      const result = reconcileClaudeDraft(editor, file.name, prompt, previousCards);
+      if (result) return result;
+    }
     const existing = composerAttachmentState(editor, file.name, target.site);
     if (existing !== "missing") return { ok: true, reason: existing };
     const form = editor.closest("form");
@@ -4524,7 +4594,7 @@ var ZoteroAIReading = {
         catch (_) { continue; }
       }
       if (input.files?.[0]?.name !== file.name) continue;
-      dispatchInputEvents(input);
+      dispatchInputEvents(input, target.site === "claude");
       return { ok: true, reason: "input-selected" };
     }
     if (!allowPaste) return { ok: false, reason: "no-input" };
@@ -4542,8 +4612,8 @@ var ZoteroAIReading = {
     return { ok: true, reason: "paste-dispatched" };
   }
 
-  function dispatchInputEvents(input) {
-    for (const type of ["input", "change"]) {
+  function dispatchInputEvents(input, changeOnly = false) {
+    for (const type of changeOnly ? ["change"] : ["input", "change"]) {
       try {
         input.dispatchEvent(new content.Event(type, { bubbles: true, composed: true }));
       }
@@ -6180,16 +6250,21 @@ var ZoteroAIReading = {
   ${this.getReaderComposerHelpers()}
 
   const target = ${JSON.stringify(target)};
+  let lastEditor = null, stable = 0;
   function waitForEditor(attemptsLeft) {
     const blocked = target && composerBlocked(target);
-    if (blocked) {
+    if (blocked && (blocked !== "disabled" || attemptsLeft <= 0)) {
       sendAsyncMessage(replyName, { ready: false, reason: blocked });
       return false;
     }
-    const editor = target ? composerEditor(target) : findEditor();
-    if (editor) {
+    const editor = target ? (!blocked && !uploadDisabled(target.site) && composerEditor(target)) : findEditor();
+    // An editor can be replaced while the page restores a previous draft.
+    stable = editor && editor === lastEditor ? stable + 1 : 0;
+    lastEditor = editor;
+    const required = target?.waitForMount ? (target.site === "claude" ? 3 : 2) : 0;
+    if (editor && stable >= required) {
       if (!target) focusEditor(editor);
-      sendAsyncMessage(replyName, { ready: true });
+      sendAsyncMessage(replyName, { ready: true, stableMs: stable * 250 });
       return true;
     }
     if (attemptsLeft > 0) {

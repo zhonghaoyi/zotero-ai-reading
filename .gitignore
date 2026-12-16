@@ -7,12 +7,13 @@ zai-diag*.json
 preferences.js
 preferences.css
 
-# Keep the current public install package only.
+# Track published packages and ignore local preview builds.
 dist/*
 !dist/
 !dist/zotero-ai-reading-0.4.136.xpi
 !dist/zotero-ai-reading-0.4.141.xpi
 !dist/zotero-ai-reading-0.4.142.xpi
 !dist/zotero-ai-reading-0.4.143.xpi
+!dist/zotero-ai-reading-0.4.144.xpi
 
 node_modules/

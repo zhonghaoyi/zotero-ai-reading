@@ -67,7 +67,7 @@ External browsers, other AI services, and older Zotero runtimes may still need t
 
 ## Install
 
-For Windows, download [zotero-ai-reading-0.4.143.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.143.xpi). For macOS, see the [main branch](https://github.com/zhonghaoyi/zotero-ai-reading/tree/main).
+For Windows, download [zotero-ai-reading-0.4.144.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.144.xpi). For macOS, see the [main branch](https://github.com/zhonghaoyi/zotero-ai-reading/tree/main).
 
 Open the gear menu in Zotero’s plugin manager, choose **Install Plugin From File**, and select the downloaded XPI.
 
@@ -119,6 +119,7 @@ On Windows, select PDF file mode and enable the right-side reader pane and auto-
 
 On compatible Zotero runtimes, the plugin waits for the ChatGPT, Claude, or Gemini composer, checks for the current PDF attachment, and fills the prompt while preserving existing drafts. The external paste delay does not affect this workflow.
 
+- When Claude restores a draft, the plugin replaces older plugin PDFs only if the prompt still matches your template. If you edited the draft, the plugin keeps the attachments and pauses. Review the draft and remove the previous paper before clicking **Paste** (粘贴).
 - If the pane asks you to sign in, sign in there, return to the chat, and click **Paste** (粘贴).
 - If attachment confirmation times out, check the composer first. Click **Paste** only if the PDF is missing.
 - If the site shows the matching file is still processing, the plugin waits up to about one more minute without attaching it again.

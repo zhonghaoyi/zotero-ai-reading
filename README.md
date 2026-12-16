@@ -67,7 +67,7 @@ Zotero AI Reading 是一个 Zotero 7+ 插件，用来把当前选中文献的 PD
 
 ## 安装
 
-Windows 用户请下载 [zotero-ai-reading-0.4.143.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.143.xpi)。macOS 用户请前往 [main 分支](https://github.com/zhonghaoyi/zotero-ai-reading/tree/main)。
+Windows 用户请下载 [zotero-ai-reading-0.4.144.xpi](https://raw.githubusercontent.com/zhonghaoyi/zotero-ai-reading/windows/dist/zotero-ai-reading-0.4.144.xpi)。macOS 用户请前往 [main 分支](https://github.com/zhonghaoyi/zotero-ai-reading/tree/main)。
 
 在 Zotero 的插件管理器中打开齿轮菜单，选择「从文件安装插件」，再选择下载的 XPI。
 
@@ -119,6 +119,7 @@ zoteroaireading@zhonghaoyi.dev
 
 在支持直接传递文件的 Zotero 环境中，插件会等待 ChatGPT、Claude 或 Gemini 的输入框就绪。确认当前 PDF 的附件后，插件才会填写提示词，并保留已有草稿。外部粘贴延迟设置不影响这个流程。
 
+- Claude 恢复草稿时，只有提示词仍与模板一致，插件才会替换之前自动添加的 PDF。如果你已编辑草稿，插件会保留附件并暂停上传。请检查草稿，移除旧 PDF 后再点「粘贴」。
 - 若提示需要登录，请在面板内登录，回到对话页后点「粘贴」。
 - 若提示未确认附件，请先检查输入框旁是否已有 PDF。没有附件时再点「粘贴」重试。
 - 若页面显示当前 PDF 仍在处理中，插件会继续等待约一分钟，不会自动重复添加文件。

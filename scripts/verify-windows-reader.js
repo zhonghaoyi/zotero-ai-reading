@@ -43,14 +43,39 @@ function fixture(scenario, site) {
     ...card, get textContent() { return card.textContent; }, getAttribute: () => null,
     closest: () => null, querySelector: () => card
   };
+  const extras = [];
+  const removeButton = name => ({
+    getAttribute: key => key === "aria-label" ? "Remove " + name : null,
+    closest: () => null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    click() {
+      events.push("remove " + name);
+      if (scenario !== "stuck") extras.splice(extras.indexOf(this), 1);
+    }
+  });
+  if (["restored", "edited", "duplicate", "stuck"].includes(scenario)) {
+    extras.push(removeButton("notes.pdf"), removeButton("zotero-ai-reading-1-ZYXW8765.pdf"));
+    if (scenario === "duplicate") {
+      extras.push(removeButton(fileName), removeButton(fileName));
+      card.textContent = fileName;
+    }
+  }
   const form = {
-    querySelectorAll: selector => selector === "input[type='file']" ? (scenario === "standalone" ? [] : inputs) : [wrapper, card],
+    querySelectorAll(selector) {
+      if (selector === "input[type='file']") return scenario === "standalone" ? [] : inputs;
+      if (selector.startsWith("button[aria-label]")) return now >= 500 ? extras : [];
+      if (selector.startsWith("[role='status']")) {
+        return scenario === "processing" && events.includes("file") && now < 4000 ? [{ textContent: "Processing " + fileName, closest: () => null }] : [];
+      }
+      return [wrapper, card];
+    },
     contains: () => true
   };
   card.parentElement = form;
   function accept(file, pasted = false) {
     assert.equal(file.name, fileName);
     assert.equal(file.size, 46000426);
+    if (scenario === "startup") assert(now >= 3000, "Attachment control is disabled");
     events.push("file");
     if (scenario === "ignore" && !pasted) return;
     if (compactPreview) {
@@ -70,6 +95,7 @@ function fixture(scenario, site) {
       closest: selector => site === "gemini" && selector === "images-files-uploader" && types === ".pdf" ? form : null,
       mozSetFileArray(files) { this.files = files; },
       dispatchEvent(event) {
+        if (site === "claude") assert.equal(event.type, "change");
         if (event.type === "change") {
           if (types !== ".pdf") events.push("wrong-input");
           accept(this.files[0]);
@@ -82,7 +108,8 @@ function fixture(scenario, site) {
   if (scenario === "standalone") inputs.unshift(fileInput(""));
   if (site === "gemini" && inputs.length) inputs.unshift(fileInput("application/pdf"));
   const editor = {
-    isContentEditable: true, textContent: scenario === "draft" ? "My draft" : "",
+    isContentEditable: true, textContent: ["draft", "edited"].includes(scenario) ? "My draft" :
+      extras.length ? options.prompt : "",
     closest: selector => /^(form|input-area-v2|\[data-testid='chat-input-container'\])/.test(selector) ? form : null,
     getBoundingClientRect: () => ({ width: 480, height: 120 }),
     contains: () => false, focus() {},
@@ -125,6 +152,12 @@ function fixture(scenario, site) {
         return true;
       },
       querySelectorAll(selector) {
+        if (selector.startsWith("button[aria-label]") && scenario === "startup") {
+          return [{
+            disabled: now < 3000, closest: () => null, getBoundingClientRect: () => ({ width: 32, height: 32 }),
+            getAttribute: key => key === "aria-label" ? (site === "chatgpt" ? "Add files and more" : "上传和工具") : null
+          }];
+        }
         if (selector === editorSelector && (scenario !== "late" || now >= 17000)) return [editor];
         if (selector === "input[type='file']") return inputs;
         return [];
@@ -179,7 +212,9 @@ async function verifySite(site) {
   const { origin } = new URL(url);
   const scenarios = ["clear", "late", "paste", "ignore", "error", "draft", "attached", "closed", "redirect"];
   if (site !== "chatgpt") scenarios.push("login", "busy", "slow", "pending", "erased", "reset");
-  if (site === "claude") scenarios.push("standalone");
+  if (site === "claude") scenarios.push("standalone", "restored", "duplicate", "stuck", "edited");
+  else scenarios.push("startup");
+  if (site === "chatgpt") scenarios.push("processing");
   if (site === "gemini") scenarios.push("disabled", "tooltip", "unrelated-tooltip");
   for (const scenario of scenarios) {
     const { api, reader, frame, content, events, editor, statuses, listeners, userListeners, reads, options, elapsed } = fixture(scenario, site);
@@ -208,6 +243,14 @@ async function verifySite(site) {
         assert.deepEqual(events, ["file", "file", "prompt"]);
       }
     }
+    else if (["restored", "edited", "duplicate", "stuck"].includes(scenario)) {
+      const old = "remove zotero-ai-reading-1-ZYXW8765.pdf";
+      const expected = { restored: [old, "file"], edited: [], duplicate: [old, "remove " + fileName], stuck: [old] };
+      assert.deepEqual(events, expected[scenario], scenario);
+      assert.equal(editor.textContent, scenario === "edited" ? "My draft" : options.prompt);
+      if (scenario === "edited" || scenario === "stuck") assert.match(statuses.at(-1), /已保留旧附件/);
+      else assert.match(statuses.at(-1), /已显示 PDF/);
+    }
     else if (scenario === "draft") {
       assert.deepEqual(events, ["file"]);
       assert.equal(editor.textContent, "My draft");
@@ -218,7 +261,9 @@ async function verifySite(site) {
     }
     else {
       assert.deepEqual(events, scenario === "attached" ? ["prompt"] : ["file", "prompt"], scenario);
-      if (scenario === "slow") assert(elapsed() >= 12500 && elapsed() < 15000);
+      if (scenario === "processing") assert(elapsed() >= 4000);
+      else if (scenario === "startup") assert(elapsed() >= 3000);
+      else if (scenario === "slow") assert(elapsed() >= 12500 && elapsed() < 15000);
       else if (scenario === "busy") assert(elapsed() >= 2600);
       else if (scenario !== "late") assert(elapsed() < 2200);
     }
